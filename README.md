@@ -116,6 +116,8 @@ python main.py --log-events --dry-run
   （`input_audio_buffer.commit` 会把音频和图像缓冲一起提交），再 `response.create`，
   保证模型下一轮能看到操作后的最新屏幕；
 - 叠加层通过 `WS_EX_TRANSPARENT` 实现鼠标穿透，避免挡住点击；
+- 自动连续模式：用户说“自己玩/继续/不要停”时开启，模型某轮只回文字未调工具时
+  客户端会自动补发最新画面、发送“继续”并再次 `response.create`；说“停/暂停”或调用 `finish` 退出；
 - 输入音频 16k PCM，输出音频 24k PCM；
 - 工具调用：服务端下发 function call → 执行 → `conversation.item.create(function_call_output)` → `response.create`。
 

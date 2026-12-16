@@ -483,6 +483,7 @@ class RealtimeClient:
             transcript = event.get("transcript", "")
             self._log(f"[听到] {transcript}")
             self._update_autonomous(transcript)
+            self._maybe_autocontinue()
         elif kind in ("response.text.delta", "response.audio_transcript.delta"):
             delta = event.get("delta", "")
             if delta:
@@ -525,7 +526,9 @@ class RealtimeClient:
             self._autonomous = True
             self._autocontinue_streak = 0
             self._log("[模式] 自动连续操作")
-        elif re.search(r"(停下|停止|停一下|别玩|别动|暂停|先停|不用了|结束吧|^停$)", t):
+        elif re.search(r"(停下|停止|停一下|别玩|别动|暂停|先停|不用了|结束吧|^停$)", t) and not re.search(
+            r"(怎么|为什么|咋|吗|？|\?)", t
+        ):
             self._autonomous = False
             self._log("[模式] 停止自动连续操作")
 

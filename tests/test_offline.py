@@ -376,8 +376,48 @@ class AutonomousModeTests(unittest.TestCase):
         self.assertTrue(client._autonomous)
         client._update_autonomous("继续啊，我没说停，你就不要停。")
         self.assertTrue(client._autonomous)
+        client._update_autonomous("你怎么停下来了？")
+        self.assertTrue(client._autonomous)
         client._update_autonomous("好了，停下来别玩了")
         self.assertFalse(client._autonomous)
+
+
+class AutoContinueFlowTests(unittest.TestCase):
+    def test_text_only_response_in_autonomous_mode_triggers_continue(self):
+        cfg = Config(api_key="k")
+
+        async def scenario():
+            events = [
+                {"type": "session.updated"},
+                {"type": "response.created", "response": {"id": "resp_a"}},
+                {"type": "response.text.delta", "delta": "好的，我继续"},
+                {"type": "response.done", "response": {"id": "resp_a"}},
+            ]
+            transport, client = make_client(cfg, events, lambda n, a: {})
+            client._update_autonomous("新开一局，自己玩。")
+            await client.append_audio(b"\x00" * 8000)
+
+            def request_frame():
+                asyncio.create_task(client.append_image(b"\xff\xd8\xff"))
+
+            client.set_frame_requester(request_frame)
+            await client.start()
+            await asyncio.sleep(0.5)
+            # 自动继续后模型又开始响应，确认新一轮已经触发
+            client._autonomous = False
+            await client.close()
+            return transport
+
+        transport = run(scenario())
+        types = transport.types()
+        self.assertIn("input_audio_buffer.commit", types)
+        self.assertIn("response.create", types)
+        msg = next(
+            e for e in transport.sent
+            if e["type"] == "conversation.item.create"
+            and e["item"].get("type") == "message"
+        )
+        self.assertEqual(msg["item"]["content"][0]["text"], "继续")
 
 
 class ClickGuardTests(unittest.TestCase):
