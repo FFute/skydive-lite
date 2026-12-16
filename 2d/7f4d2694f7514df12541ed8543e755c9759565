@@ -1,0 +1,18 @@
+README.md
+  h_a1f200e15ba05d 120
+capture.py
+  h_a1f200e15ba05d 32,83-85,99-125
+config.py
+  h_a1f200e15ba05d 66
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.7",
+  "base_commit_sha": "2d7f4d2694f7514df12541ed8543e755c9759565",
+  "prompts": {},
+  "humans": {
+    "h_a1f200e15ba05d": {
+      "author": "FFute <8198810+FFute@users.noreply.github.com>"
+    }
+  }
+}
