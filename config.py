@@ -54,6 +54,7 @@ class Config:
     voice: str = "Tina"
     # 只输出文本，避免模型语音回放被麦克风录进去造成误触发 VAD
     output_modalities: tuple[str, ...] = ("text",)
+    speak: bool = False  # True 时同时输出语音并播放（--speak / SKYDIVE_SPEAK）
     # None / "manual" = 关闭服务端 VAD，由客户端本地 VAD 决定何时 commit + response.create。
     # 原因：server_vad 模式会丢弃静音音频，工具调用后想提交最新截图时
     # input_audio_buffer.commit 会报 "buffer too small, or have no audio"。
@@ -98,6 +99,7 @@ class Config:
             confirm_all=_env_bool("SKYDIVE_CONFIRM_ALL"),
             log_events=_env_bool("SKYDIVE_LOG_EVENTS"),
             fake=_env_bool("SKYDIVE_FAKE"),
+            speak=_env_bool("SKYDIVE_SPEAK"),
             vad_silence_ms=int(os.getenv("SKYDIVE_VAD_SILENCE_MS", cls.vad_silence_ms)),
             auto_continue=_env_bool("SKYDIVE_AUTO_CONTINUE"),
             turn_detection=(

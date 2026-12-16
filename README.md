@@ -69,6 +69,7 @@ python main.py --log-events --dry-run
 | `--coord-space` | `auto` / `image` / `normalized` / `screen` |
 | `--no-diff` | 关闭帧差，屏幕没变也照发 |
 | `--play-audio` | 播放模型语音（务必戴耳机，否则回声会触发 VAD） |
+| `--speak` | 模型同时输出文字+语音并播放想法/动作（对应 `SKYDIVE_SPEAK=1`；播报期间麦克风自动静音送入防回声） |
 | `--fake` | 假屏幕 + 假麦克风，不碰真实设备 |
 
 中止：**双击 Esc**（全局监听），或 Ctrl+C。

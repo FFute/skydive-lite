@@ -30,6 +30,7 @@ def parse_args(argv: list[str]) -> tuple[Config, str, bool]:
     p.add_argument("--ws-url", default=None, help="Realtime WebSocket 地址")
     p.add_argument("--model", default=None)
     p.add_argument("--play-audio", action="store_true", help="播放模型语音（建议戴耳机）")
+    p.add_argument("--speak", action="store_true", help="让模型用语音播报想法和动作（同时输出文字）")
     p.add_argument("--log-events", action="store_true", help="打印原始服务端事件，排查协议用")
     p.add_argument("--no-diff", action="store_true", help="关闭帧差，屏幕没变也照发")
     a = p.parse_args(argv)
@@ -57,6 +58,10 @@ def parse_args(argv: list[str]) -> tuple[Config, str, bool]:
         cfg.log_events = True
     if a.no_diff:
         cfg.frame_diff_threshold = 0
+    if a.speak:
+        cfg.speak = True
+    if cfg.speak:
+        cfg.output_modalities = ("text", "audio")
     return cfg, a.say, a.play_audio
 
 
@@ -124,7 +129,7 @@ async def amain(cfg: Config, say: str, play_audio: bool) -> None:
         overlay.set_screen_geometry(screen_w, screen_h, screen_left, screen_top)
 
     executor = ActionExecutor(cfg, (screen_w, screen_h), overlay=overlay)
-    player = AudioPlayer() if play_audio else None
+    player = AudioPlayer() if (play_audio or cfg.speak) else None
     if player:
         player.start()
 
@@ -147,7 +152,14 @@ async def amain(cfg: Config, say: str, play_audio: bool) -> None:
         )
     )
 
-    audio_pump = AudioPump(audio_source, client.append_audio, on_first_chunk=gate.set)
+    async def send_audio(pcm: bytes) -> None:
+        # 助手正在播报语音时，把麦克风输入替换为静音，避免扬声器回声触发本地 VAD / 被当成用户说话
+        if player and player.is_playing():
+            await client.append_audio(b"\x00" * len(pcm))
+        else:
+            await client.append_audio(pcm)
+
+    audio_pump = AudioPump(audio_source, send_audio, on_first_chunk=gate.set)
 
     last_geom = [screen_w, screen_h, screen_left, screen_top]
 

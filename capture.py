@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import queue
 import threading
 import time
 from dataclasses import dataclass
@@ -189,24 +190,57 @@ class FakeMicSource:
 
 
 class AudioPlayer:
-    """可选：把模型返回的 24k PCM 播出来（默认不启用，避免回声触发 VAD）。"""
+    """可选：把模型返回的 24k PCM 播出来（队列+播放线程，避免阻塞事件循环）。"""
 
     def __init__(self, sample_rate: int = 24_000) -> None:
         self.sample_rate = sample_rate
         self._stream = None
+        self._q: "queue.Queue[bytes | None]" = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._busy_until = 0.0
+        self._lock = threading.Lock()
 
     def start(self) -> None:
         import sounddevice as sd
 
         self._stream = sd.OutputStream(samplerate=self.sample_rate, channels=1, dtype="int16")
         self._stream.start()
+        self._thread = threading.Thread(target=self._play_loop, daemon=True)
+        self._thread.start()
+
+    def _play_loop(self) -> None:
+        while True:
+            pcm = self._q.get()
+            if pcm is None:
+                break
+            try:
+                if self._stream is not None:
+                    self._stream.write(pcm)
+            except Exception:
+                pass
 
     def write(self, pcm: bytes) -> None:
-        if self._stream is not None:
-            self._stream.write(pcm)
+        if self._stream is None or not pcm:
+            return
+        duration = len(pcm) / max(self.sample_rate * 2, 1)
+        with self._lock:
+            now = time.monotonic()
+            base = max(now, self._busy_until)
+            self._busy_until = base + duration
+        self._q.put(bytes(pcm))
+
+    def is_playing(self) -> bool:
+        with self._lock:
+            return time.monotonic() < self._busy_until + 0.15
 
     def stop(self) -> None:
+        self._q.put(None)
+        if self._thread is not None:
+            self._thread.join(timeout=1)
+            self._thread = None
         if self._stream is not None:
             self._stream.stop()
             self._stream.close()
             self._stream = None
+        with self._lock:
+            self._busy_until = 0.0
