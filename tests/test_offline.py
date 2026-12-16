@@ -384,7 +384,7 @@ class AutonomousModeTests(unittest.TestCase):
 
 class AutoContinueFlowTests(unittest.TestCase):
     def test_text_only_response_in_autonomous_mode_triggers_continue(self):
-        cfg = Config(api_key="k")
+        cfg = Config(api_key="k", auto_continue=True)
 
         async def scenario():
             events = [
@@ -418,6 +418,29 @@ class AutoContinueFlowTests(unittest.TestCase):
             and e["item"].get("type") == "message"
         )
         self.assertIn("调用下一个工具", msg["item"]["content"][0]["text"])
+
+
+class AutoContinueDisabledByDefaultTests(unittest.TestCase):
+    def test_auto_continue_is_off_by_default(self):
+        cfg = Config(api_key="k")
+
+        async def scenario():
+            events = [
+                {"type": "session.updated"},
+                {"type": "response.created", "response": {"id": "resp_a"}},
+                {"type": "response.text.delta", "delta": "好，继续玩。"},
+                {"type": "response.done", "response": {"id": "resp_a"}},
+            ]
+            transport, client = make_client(cfg, events, lambda n, a: {})
+            client._update_autonomous("自己玩")
+            await client.append_audio(b"\x00" * 8000)
+            await client.start()
+            await asyncio.sleep(0.4)
+            await client.close()
+            return transport
+
+        transport = run(scenario())
+        self.assertNotIn("response.create", transport.types())
 
 
 class ClickGuardTests(unittest.TestCase):

@@ -533,7 +533,7 @@ class RealtimeClient:
             self._log("[模式] 停止自动连续操作")
 
     def _maybe_autocontinue(self) -> None:
-        if not self._autonomous:
+        if not self._cfg.auto_continue or not self._autonomous:
             return
         if self._pending_outputs or self._active_responses or self._pending_response:
             return
@@ -551,7 +551,7 @@ class RealtimeClient:
         """自动连续模式下，模型只回了文字没调工具时，补一帧新画面并催它继续动手。"""
         try:
             await asyncio.sleep(0.15)
-            if not self._autonomous:
+            if not self._cfg.auto_continue or not self._autonomous:
                 return
             if self._pending_outputs or self._active_responses or self._pending_response:
                 return
