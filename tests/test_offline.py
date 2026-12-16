@@ -536,6 +536,35 @@ class AutoContinueClassificationTests(unittest.TestCase):
         self.assertEqual(creates[0].get("response", {}).get("tool_choice"), "required")
 
 
+class AudioSuppressionTests(unittest.TestCase):
+    def test_no_audio_between_commit_and_response_created(self):
+        cfg = Config(api_key="k")
+
+        async def scenario():
+            transport, client = make_client(cfg, [], lambda n, a: {})
+            await client.start()
+            await client.append_audio(b"\x01\x00" * 1600)
+            await client._commit_buffer_and_wait()
+            commit_idx = max(
+                i for i, e in enumerate(transport.sent) if e.get("type") == "input_audio_buffer.commit"
+            )
+            await client.append_audio(b"\x02\x00" * 1600)
+            await client._send_response_create()
+            mid = transport.types()[commit_idx + 1:]
+            await transport._queue.put(json.dumps({
+                "type": "response.created", "response": {"id": "r_audio"},
+            }))
+            await asyncio.sleep(0.05)
+            after = transport.types()[commit_idx + 1:]
+            await client.close()
+            return mid, after
+
+        mid, after = run(scenario())
+        self.assertNotIn("input_audio_buffer.append", mid)
+        self.assertEqual(mid[-1], "response.create")
+        self.assertIn("input_audio_buffer.append", after)
+
+
 class FinishStopsLoopTests(unittest.TestCase):
     def test_finish_closes_turn_without_tools(self):
         cfg = Config(api_key="k")

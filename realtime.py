@@ -121,6 +121,12 @@ class RealtimeClient:
         self._pending_user_task: asyncio.Task[None] | None = None
         self._last_vad_end_at = 0.0
         self._last_commit_at = 0.0
+        # commit 到 response.create 之间暂停音频发送：
+        # 否则服务端会把 commit 之后到达的那一小段音频自动再提交成一个额外 user turn，
+        # 每次工具调用多出一条无人响应的 turn，累积 8 条就会 Turn queue overflow。
+        self._suppress_audio_send = False
+        self._held_audio: list[bytes] = []
+        self._audio_pause_gen = 0
         self._response_idle = asyncio.Event()
         self._response_idle.set()
         self._pending_outputs: list[tuple[str, str]] = []
@@ -212,12 +218,19 @@ class RealtimeClient:
         event.setdefault("event_id", _event_id())
         payload = json.dumps(event, ensure_ascii=False)
         kind = event.get("type", "")
-        if self._event_log is not None:
-            try:
-                self._event_log(f"[SEND] {_brief_event(event)}")
-            except Exception:
-                pass
         async with self._send_lock:
+            if kind == "input_audio_buffer.append" and self._suppress_audio_send:
+                # commit 等待确认/准备 response.create 期间先扣住音频，稍后再发，避免被自动提交成额外 turn
+                try:
+                    self._held_audio.append(base64.b64decode(event.get("audio", "")))
+                except Exception:
+                    pass
+                return
+            if self._event_log is not None:
+                try:
+                    self._event_log(f"[SEND] {_brief_event(event)}")
+                except Exception:
+                    pass
             await self._t.send(payload)
             if kind == "input_audio_buffer.append":
                 self._input_audio_ready.set()
@@ -230,6 +243,34 @@ class RealtimeClient:
             if kind == "response.create":
                 self._pending_response = True
                 self._refresh_response_idle()
+
+    async def _resume_audio(self) -> None:
+        """恢复音频发送并把暂停期间扣住的 PCM 补发到新输入缓冲。"""
+        held, self._held_audio = self._held_audio, []
+        self._suppress_audio_send = False
+        for chunk in held:
+            await self.send_event(
+                {"type": "input_audio_buffer.append", "audio": base64.b64encode(chunk).decode()}
+            )
+
+    async def _send_response_create(self, response: dict[str, Any] | None = None) -> None:
+        event: dict[str, Any] = {"type": "response.create"}
+        if response is not None:
+            event["response"] = response
+        await self.send_event(event)
+        if not self._suppress_audio_send:
+            return
+        # commit 后继续按住音频，直到服务端真正 response.created 再补发，
+        # 否则紧跟在 response.create 后面的音频会被服务端自动提交成额外 user turn。
+        self._audio_pause_gen += 1
+        gen = self._audio_pause_gen
+
+        async def fallback_resume() -> None:
+            await asyncio.sleep(5.0)
+            if self._suppress_audio_send and self._audio_pause_gen == gen:
+                await self._resume_audio()
+
+        asyncio.create_task(fallback_resume())
 
     def _refresh_response_idle(self) -> None:
         if self._active_responses or self._pending_response:
@@ -267,10 +308,10 @@ class RealtimeClient:
         await self.send_event({"type": "session.update", "session": session})
 
     async def append_audio(self, pcm: bytes) -> None:
+        await self._feed_vad(pcm)
         await self.send_event(
             {"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm).decode()}
         )
-        await self._feed_vad(pcm)
 
     async def _feed_vad(self, pcm: bytes) -> None:
         """本地能量 VAD：turn_detection=None（manual）时，用户说完一句后自己 commit + response.create。"""
@@ -316,12 +357,17 @@ class RealtimeClient:
         """提交输入缓冲并等待服务端确认（input_audio_buffer.committed），
         否则紧接着的 response.create 可能赶在用户消息创建前到达，模型会响应上一轮旧输入。"""
         self._commit_acked.clear()
-        await self.send_event({"type": "input_audio_buffer.commit"})
-        self._last_commit_at = time.monotonic()
+        self._suppress_audio_send = True
         try:
-            await asyncio.wait_for(self._commit_acked.wait(), timeout)
-        except asyncio.TimeoutError:
-            pass
+            await self.send_event({"type": "input_audio_buffer.commit"})
+            self._last_commit_at = time.monotonic()
+            try:
+                await asyncio.wait_for(self._commit_acked.wait(), timeout)
+            except asyncio.TimeoutError:
+                pass
+        except Exception:
+            await self._resume_audio()
+            raise
 
     async def _commit_and_respond(self) -> None:
         if not self._input_audio_ready.is_set():
@@ -347,7 +393,9 @@ class RealtimeClient:
             self._last_vad_end_at = 0.0
             await self._commit_buffer_and_wait()
             if self._response_idle.is_set() and not self._vad_speaking:
-                await self.send_event({"type": "response.create"})
+                await self._send_response_create()
+            else:
+                await self._resume_audio()
 
     def _schedule_pending_user_turn(self) -> None:
         if not self._pending_user_turn:
@@ -450,7 +498,7 @@ class RealtimeClient:
                 },
             }
         )
-        await self.send_event({"type": "response.create"})
+        await self._send_response_create()
 
     async def cancel_response(self) -> None:
         try:
@@ -535,8 +583,14 @@ class RealtimeClient:
                 self._pending_response = False
                 self._refresh_response_idle()
                 self._commit_acked.set()
+                if self._suppress_audio_send:
+                    self._audio_pause_gen += 1
+                    asyncio.create_task(self._resume_audio())
             elif "Error committing input audio buffer" in msg:
                 self._commit_acked.set()
+                if self._suppress_audio_send:
+                    self._audio_pause_gen += 1
+                    asyncio.create_task(self._resume_audio())
             else:
                 self._failed.set()
                 self._commit_acked.set()
@@ -561,6 +615,9 @@ class RealtimeClient:
                 self._active_responses.add("<active>")
             self._pending_response = False
             self._refresh_response_idle()
+            if self._suppress_audio_send:
+                self._audio_pause_gen += 1
+                asyncio.create_task(self._resume_audio())
             if self._cancel_when_created:
                 self._cancel_when_created = False
                 asyncio.create_task(self.cancel_response())
@@ -580,6 +637,9 @@ class RealtimeClient:
             else:
                 self._active_responses.clear()
             self._cancel_when_created = False
+            if self._suppress_audio_send:
+                self._audio_pause_gen += 1
+                asyncio.create_task(self._resume_audio())
             self._refresh_response_idle()
             self._schedule_flush()
             self._maybe_autocontinue()
@@ -695,12 +755,11 @@ class RealtimeClient:
                         self._pending_user_turn = False
                         await self._commit_buffer_and_wait()
                     if not (self._response_idle.is_set() and not self._vad_speaking):
+                        await self._resume_audio()
                         return
                     # 用 tool_choice=required 强制这一轮必须产出工具调用，而不是又只回文字；
                     # 不额外插入用户消息，避免多占一轮 turn。
-                    await self.send_event(
-                        {"type": "response.create", "response": {"tool_choice": "required"}}
-                    )
+                    await self._send_response_create({"tool_choice": "required"})
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -816,13 +875,10 @@ class RealtimeClient:
                 if is_finish:
                     # finish 收尾：用 tool_choice=none 关闭本轮 turn，防止再调工具或留下未关闭 turn
                     self._closing_after_finish = True
-                    await self.send_event(
+                    await self._send_response_create(
                         {
-                            "type": "response.create",
-                            "response": {
-                                "tool_choice": "none",
-                                "instructions": "任务已经完成。不要调用任何工具，只用一句简短自然的话确认结果。",
-                            },
+                            "tool_choice": "none",
+                            "instructions": "任务已经完成。不要调用任何工具，只用一句简短自然的话确认结果。",
                         }
                     )
                     return
@@ -830,7 +886,7 @@ class RealtimeClient:
                     self._pending_user_turn = False
                     await self._commit_buffer_and_wait()
                 # 3) 触发模型继续
-                await self.send_event({"type": "response.create"})
+                await self._send_response_create()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
