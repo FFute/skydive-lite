@@ -1,0 +1,24 @@
+README.md
+  h_a1f200e15ba05d 119
+main.py
+  h_a1f200e15ba05d 122-127,132,134
+overlay.py
+  h_a1f200e15ba05d 16,30-50,93-117,140-150
+realtime.py
+  h_a1f200e15ba05d 90,97,474-478
+tests/test_offline.py
+  h_a1f200e15ba05d 423-446
+tools.py
+  h_a1f200e15ba05d 168
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.7",
+  "base_commit_sha": "ff0f5f8135f2dbed68bdde42cf59360121231bba",
+  "prompts": {},
+  "humans": {
+    "h_a1f200e15ba05d": {
+      "author": "FFute <8198810+FFute@users.noreply.github.com>"
+    }
+  }
+}
