@@ -1,0 +1,18 @@
+actions.py
+  h_a1f200e15ba05d 270,278-282,299
+grounding.py
+  h_a1f200e15ba05d 1-206
+tests/test_offline.py
+  h_a1f200e15ba05d 430-433
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.7",
+  "base_commit_sha": "d1cdd3dd025859288be07a3a98b2f373838bc341",
+  "prompts": {},
+  "humans": {
+    "h_a1f200e15ba05d": {
+      "author": "FFute <8198810+FFute@users.noreply.github.com>"
+    }
+  }
+}
