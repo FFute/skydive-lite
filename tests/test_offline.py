@@ -370,6 +370,34 @@ class ProtocolTests(unittest.TestCase):
         )
 
 
+class DotenvTests(unittest.TestCase):
+    def test_load_dotenv_sets_missing_and_keeps_existing(self):
+        import os
+        import tempfile
+        from config import load_dotenv
+
+        with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False, encoding="utf-8") as f:
+            f.write("# comment\nDASHSCOPE_API_KEY=from-file\nDASHSCOPE_WS_URL=\"wss://example\"\n")
+            path = f.name
+        old_key = os.environ.get("DASHSCOPE_API_KEY")
+        old_url = os.environ.pop("DASHSCOPE_WS_URL", None)
+        try:
+            os.environ["DASHSCOPE_API_KEY"] = "from-env"
+            load_dotenv(path)
+            self.assertEqual(os.environ["DASHSCOPE_API_KEY"], "from-env")
+            self.assertEqual(os.environ["DASHSCOPE_WS_URL"], "wss://example")
+        finally:
+            os.unlink(path)
+            if old_key is None:
+                os.environ.pop("DASHSCOPE_API_KEY", None)
+            else:
+                os.environ["DASHSCOPE_API_KEY"] = old_key
+            if old_url is None:
+                os.environ.pop("DASHSCOPE_WS_URL", None)
+            else:
+                os.environ["DASHSCOPE_WS_URL"] = old_url
+
+
 class CoordinateTests(unittest.TestCase):
     def test_normalized(self):
         self.assertEqual(resolve_coords(0.5, 0.5, "normalized", (1280, 720), (1920, 1080)),

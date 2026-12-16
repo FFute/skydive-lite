@@ -3,6 +3,33 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+
+
+def load_dotenv(path: str | Path | None = None) -> None:
+    """读取项目根目录的 .env（不覆盖已经存在的环境变量）。"""
+    env_path = Path(path) if path is not None else Path(__file__).resolve().parent / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key:
+            os.environ.setdefault(key, value)
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -55,6 +82,7 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
+        load_dotenv()
         return cls(
             api_key=os.getenv("DASHSCOPE_API_KEY", ""),
             ws_url=os.getenv("DASHSCOPE_WS_URL", cls.ws_url),

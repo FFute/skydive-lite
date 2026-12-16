@@ -37,7 +37,7 @@ $env:DASHSCOPE_API_KEY="sk-xxx"
 # qwen3.8-omni-flash-realtime 必须使用业务空间专属域名（{WorkspaceId} 换成你的业务空间 ID）
 $env:DASHSCOPE_WS_URL="wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime"
 # 旧型号也可以用通用域名：wss://dashscope.aliyuncs.com/api-ws/v1/realtime
-# 或者复制 .env.example 为 .env 后自行加载（demo 不自动读 .env）
+# 或者复制 .env.example 为 .env：程序启动时会自动读取项目根目录的 .env（不会覆盖已有环境变量）
 ```
 
 ## 运行
