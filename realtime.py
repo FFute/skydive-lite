@@ -17,6 +17,7 @@ import asyncio
 import base64
 import json
 import math
+import re
 import sys
 import uuid
 from typing import Any, Callable
@@ -121,6 +122,9 @@ class RealtimeClient:
         self._vad_silence_ms = 0
         self._vad_loud_chunks = 0
         self._noise_floor = 120.0
+        self._autonomous = False
+        self._autocontinue_task: asyncio.Task[None] | None = None
+        self._autocontinue_streak = 0
         self._calls: dict[str, dict[str, str]] = {}
         self._handled: set[str] = set()
         self._text = ""
@@ -364,6 +368,7 @@ class RealtimeClient:
 
     async def say(self, text: str) -> None:
         """用文字下指令（等价于用户说了一句话）。"""
+        self._update_autonomous(text)
         await self.send_event(
             {
                 "type": "conversation.item.create",
@@ -473,8 +478,11 @@ class RealtimeClient:
                 self._active_responses.clear()
             self._refresh_response_idle()
             self._schedule_flush()
+            self._maybe_autocontinue()
         elif kind == "conversation.item.input_audio_transcription.completed":
-            self._log(f"[听到] {event.get('transcript', '')}")
+            transcript = event.get("transcript", "")
+            self._log(f"[听到] {transcript}")
+            self._update_autonomous(transcript)
         elif kind in ("response.text.delta", "response.audio_transcript.delta"):
             delta = event.get("delta", "")
             if delta:
@@ -508,6 +516,73 @@ class RealtimeClient:
                 print()
                 self._text = ""
 
+    def _update_autonomous(self, text: str) -> None:
+        """用户说“自己玩/继续/不要停”时进入自动连续模式，说“停/暂停”时退出。"""
+        t = (text or "").strip()
+        if not t:
+            return
+        if re.search(r"(继续|接着|自己玩|自己操作|不要停|别停|一直玩|一直操作)", t):
+            self._autonomous = True
+            self._autocontinue_streak = 0
+            self._log("[模式] 自动连续操作")
+        elif re.search(r"(停下|停止|停一下|别玩|别动|暂停|先停|不用了|结束吧|^停$)", t):
+            self._autonomous = False
+            self._log("[模式] 停止自动连续操作")
+
+    def _maybe_autocontinue(self) -> None:
+        if not self._autonomous:
+            return
+        if self._pending_outputs or self._active_responses or self._pending_response:
+            return
+        if self._vad_speaking:
+            return
+        if self._autocontinue_task is not None and not self._autocontinue_task.done():
+            return
+        if self._autocontinue_streak >= 3:
+            self._autonomous = False
+            self._log("[模式] 连续 3 次未执行动作，已停止自动继续")
+            return
+        self._autocontinue_task = asyncio.create_task(self._auto_continue())
+
+    async def _auto_continue(self) -> None:
+        """自动连续模式下，模型只回了文字没调工具时，补一帧新画面并催它继续动手。"""
+        try:
+            await asyncio.sleep(0.15)
+            if not self._autonomous:
+                return
+            if self._pending_outputs or self._active_responses or self._pending_response:
+                return
+            if self._vad_speaking:
+                return
+            if self._autocontinue_streak >= 3:
+                return
+            self._autocontinue_streak += 1
+            # 先等新画面并提交，让模型看到最新棋盘/界面
+            await asyncio.sleep(0.05)
+            base = self._image_count
+            if self._request_frame is not None:
+                self._request_frame()
+            await self._wait_new_image(base, 1.5)
+            if await self._wait_audio_bytes(8000, 1.0):
+                await self.send_event({"type": "input_audio_buffer.commit"})
+            await self.send_event(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "继续"}],
+                    },
+                }
+            )
+            await self.send_event({"type": "response.create"})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._log(f"[自动继续] 失败: {type(exc).__name__}: {exc}")
+        finally:
+            self._autocontinue_task = None
+
     async def _handle_call(self, call_id: str, name: str, raw_args: Any) -> None:
         if not name or (call_id and call_id in self._handled):
             return
@@ -521,11 +596,14 @@ class RealtimeClient:
         else:
             args = raw_args or {}
 
+        self._autocontinue_streak = 0
         self._log(f"[工具] {name}({args})")
         result = self._on_tool_call(name, args)
         if asyncio.iscoroutine(result):
             result = await result
 
+        if name == "finish" or (isinstance(result, dict) and result.get("action") == "finish"):
+            self._autonomous = False
         self._pending_outputs.append(
             (call_id, json.dumps(result, ensure_ascii=False))
         )

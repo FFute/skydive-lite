@@ -368,6 +368,18 @@ class ProtocolTests(unittest.TestCase):
         )
 
 
+class AutonomousModeTests(unittest.TestCase):
+    def test_autonomous_keyword_detection(self):
+        cfg = Config(api_key="k")
+        client = RealtimeClient(cfg, FakeTransport(), on_tool_call=lambda n, a: {}, logger=lambda *a: None)
+        client._update_autonomous("新开一局，自己玩。")
+        self.assertTrue(client._autonomous)
+        client._update_autonomous("继续啊，我没说停，你就不要停。")
+        self.assertTrue(client._autonomous)
+        client._update_autonomous("好了，停下来别玩了")
+        self.assertFalse(client._autonomous)
+
+
 class ClickGuardTests(unittest.TestCase):
     def test_duplicate_click_is_blocked_without_screen_refresh(self):
         cfg = Config(api_key="k", dry_run=True)
