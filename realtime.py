@@ -541,9 +541,9 @@ class RealtimeClient:
             return
         if self._autocontinue_task is not None and not self._autocontinue_task.done():
             return
-        if self._autocontinue_streak >= 3:
+        if self._autocontinue_streak >= 5:
             self._autonomous = False
-            self._log("[模式] 连续 3 次未执行动作，已停止自动继续")
+            self._log("[模式] 连续 5 次未执行动作，已停止自动继续")
             return
         self._autocontinue_task = asyncio.create_task(self._auto_continue())
 
@@ -557,7 +557,7 @@ class RealtimeClient:
                 return
             if self._vad_speaking:
                 return
-            if self._autocontinue_streak >= 3:
+            if self._autocontinue_streak >= 5:
                 return
             self._autocontinue_streak += 1
             # 先等新画面并提交，让模型看到最新棋盘/界面
@@ -574,7 +574,10 @@ class RealtimeClient:
                     "item": {
                         "type": "message",
                         "role": "user",
-                        "content": [{"type": "input_text", "text": "继续"}],
+                        "content": [{
+                            "type": "input_text",
+                            "text": "继续操作。请立即调用下一个工具（click/hotkey/wait 等），不要只回复文字；直到我明确叫停或你调用 finish。",
+                        }],
                     },
                 }
             )

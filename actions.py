@@ -53,6 +53,7 @@ class ActionExecutor:
         self.finished = False
         self.log: list[dict[str, Any]] = []
         self._last_click: tuple[int, int, str, bool] | None = None
+        self._last_click_at = 0.0
         self._same_click_count = 0
 
     # ---- 外部状态 ----
@@ -77,6 +78,9 @@ class ActionExecutor:
         handler = getattr(self, f"_do_{name}", None)
         if handler is None:
             return {"ok": False, "error": f"未知工具: {name}"}
+        if name != "click":
+            self._last_click = None
+            self._same_click_count = 0
         if self._cfg.confirm_all and not self._confirm(name, args):
             return {"ok": False, "error": "用户拒绝执行"}
         try:
@@ -93,16 +97,19 @@ class ActionExecutor:
         button = str(args.get("button", "left")).lower()
         double = bool(args.get("double", False))
         sig = (x, y, button, double)
-        if sig == self._last_click:
+        now = time.monotonic()
+        if sig == self._last_click and now - self._last_click_at < 5.0:
             self._same_click_count += 1
         else:
             self._last_click = sig
+            self._last_click_at = now
             self._same_click_count = 1
         if self._same_click_count > 1:
+            self._log(f"[拦截] 连续重复点击同一坐标 ({x}, {y})，本次未执行")
             return {
                 "ok": False,
                 "error": (
-                    f"坐标 ({x}, {y}) 刚刚已经点过且画面没变化，已拦截重复点击。"
+                    f"坐标 ({x}, {y}) 刚刚已经点过且没有其他操作，已拦截重复点击。"
                     "请立即改用其他坐标，或改用 hotkey/其他工具，禁止再次点击同一坐标。"
                 ),
                 "action": "click",

@@ -417,7 +417,7 @@ class AutoContinueFlowTests(unittest.TestCase):
             if e["type"] == "conversation.item.create"
             and e["item"].get("type") == "message"
         )
-        self.assertEqual(msg["item"]["content"][0]["text"], "继续")
+        self.assertIn("调用下一个工具", msg["item"]["content"][0]["text"])
 
 
 class ClickGuardTests(unittest.TestCase):
@@ -431,6 +431,10 @@ class ClickGuardTests(unittest.TestCase):
         self.assertFalse(r2["ok"])
         self.assertTrue(r2.get("no_screen_refresh"))
         self.assertTrue(r3["ok"])
+        # 中间做过其他操作后，允许再次点击同一个按钮（例如重新点 New Game）
+        ex.execute("hotkey", {"keys": ["left"]})
+        r4 = ex.execute("click", {"x": 0.6, "y": 0.5})
+        self.assertTrue(r4["ok"])
 
 
 class DotenvTests(unittest.TestCase):
