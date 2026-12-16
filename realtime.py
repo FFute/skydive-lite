@@ -113,6 +113,9 @@ class RealtimeClient:
         # 模型响应进行中（含刚发出 response.create 等待 response.created）时，服务端不接受图像追加
         self._active_responses: set[str] = set()
         self._pending_response = False
+        self._cancel_when_created = False
+        self._pending_user_turn = False
+        self._pending_user_task: asyncio.Task[None] | None = None
         self._response_idle = asyncio.Event()
         self._response_idle.set()
         self._pending_outputs: list[tuple[str, str]] = []
@@ -275,8 +278,11 @@ class RealtimeClient:
                     self._vad_speech_ms = 0
                     self._vad_silence_ms = 0
                     self._log("[语音] 开始")
-                    if self._active_responses or self._pending_response:
+                    if self._active_responses:
                         asyncio.create_task(self.cancel_response())
+                    elif self._pending_response:
+                        # 还没收到 response.created 时不能 cancel，等 created 再取消
+                        self._cancel_when_created = True
             else:
                 self._vad_loud_chunks = 0
             return
@@ -312,9 +318,26 @@ class RealtimeClient:
             except asyncio.TimeoutError:
                 pass
         async with self._turn_lock:
+            if not self._response_idle.is_set() or self._vad_speaking:
+                # 忙的时候不要先 commit，否则会产生一条没人响应的用户 turn，
+                # 多来几次就把服务端 turn 队列(容量 8)撑爆。等空闲后再提交。
+                self._pending_user_turn = True
+                return
+            self._pending_user_turn = False
             await self._commit_buffer_and_wait()
             if self._response_idle.is_set() and not self._vad_speaking:
                 await self.send_event({"type": "response.create"})
+
+    def _schedule_pending_user_turn(self) -> None:
+        if not self._pending_user_turn:
+            return
+        if not self._response_idle.is_set() or self._vad_speaking:
+            return
+        if self._pending_outputs or self._pending_response:
+            return
+        if self._pending_user_task is not None and not self._pending_user_task.done():
+            return
+        self._pending_user_task = asyncio.create_task(self._commit_and_respond())
 
     async def _wait_images_allowed(self, timeout: float = 1.0) -> bool:
         """等“当前有音频且不在响应中”这个条件成立，超时返回 False。"""
@@ -472,11 +495,20 @@ class RealtimeClient:
             else:
                 self._error = str(err)
             self._log(f"[error] {self._error}")
-            self._failed.set()
-            self._commit_acked.set()
-            if self._pending_response:
+            msg = self._error or ""
+            if "Cannot cancel response before response.created" in msg:
+                # 取消发得太早，但 response.create 可能仍会被服务端接受；
+                # 不能因此把本地 pending/idle 状态清掉，否则会重复发 response.create。
+                self._cancel_when_created = True
+            elif "Turn queue overflow" in msg or "Conversation already has an active response" in msg:
                 self._pending_response = False
                 self._refresh_response_idle()
+                self._commit_acked.set()
+            elif "Error committing input audio buffer" in msg:
+                self._commit_acked.set()
+            else:
+                self._failed.set()
+                self._commit_acked.set()
         elif kind == "input_audio_buffer.speech_started":
             self._log("[语音] 开始")
         elif kind == "input_audio_buffer.speech_stopped":
@@ -498,6 +530,9 @@ class RealtimeClient:
                 self._active_responses.add("<active>")
             self._pending_response = False
             self._refresh_response_idle()
+            if self._cancel_when_created:
+                self._cancel_when_created = False
+                asyncio.create_task(self.cancel_response())
         elif kind == "response.done":
             if self._text:
                 print(flush=True)
@@ -512,9 +547,11 @@ class RealtimeClient:
                     self._active_responses.discard("<active>")
             else:
                 self._active_responses.clear()
+            self._cancel_when_created = False
             self._refresh_response_idle()
             self._schedule_flush()
             self._maybe_autocontinue()
+            self._schedule_pending_user_turn()
         elif kind == "conversation.item.input_audio_transcription.completed":
             transcript = event.get("transcript", "")
             self._log(f"[听到] {transcript}")
@@ -735,6 +772,7 @@ class RealtimeClient:
                 if has_audio:
                     async with self._turn_lock:
                         if self._response_idle.is_set() and not self._vad_speaking:
+                            self._pending_user_turn = False
                             await self._commit_buffer_and_wait()
                 elif self._cfg.log_events:
                     self._log("[跳过] 音频缓冲不足，未提交图像")

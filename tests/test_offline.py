@@ -449,6 +449,51 @@ class CommitAckOrderTests(unittest.TestCase):
         self.assertIn("response.create", after)
 
 
+class InterruptCancelTests(unittest.TestCase):
+    def test_pending_response_defers_cancel_until_created(self):
+        cfg = Config(api_key="k", vad_silence_ms=200)
+
+        async def scenario():
+            transport, client = make_client(cfg, [], lambda n, a: {})
+            await client.start()
+            await client.send_event({"type": "response.create"})
+            loud = (10000).to_bytes(2, "little", signed=True) * 1600
+            await client.append_audio(loud)
+            await client.append_audio(loud)
+            await asyncio.sleep(0.05)
+            before = [e for e in transport.sent if e.get("type") == "response.cancel"]
+            await transport._queue.put(json.dumps({"type": "response.created", "response": {"id": "r1"}}))
+            await asyncio.sleep(0.05)
+            after = [e for e in transport.sent if e.get("type") == "response.cancel"]
+            await client.close()
+            return before, after
+
+        before, after = run(scenario())
+        self.assertEqual(before, [])
+        self.assertEqual(len(after), 1)
+
+    def test_cancel_too_early_error_keeps_pending_state(self):
+        cfg = Config(api_key="k")
+
+        async def scenario():
+            transport, client = make_client(cfg, [], lambda n, a: {})
+            await client.start()
+            await client.send_event({"type": "response.create"})
+            await transport._queue.put(json.dumps({
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": "Cannot cancel response before response.created", "param": "response"},
+            }))
+            await asyncio.sleep(0.05)
+            pending = client._pending_response
+            idle = client._response_idle.is_set()
+            await client.close()
+            return pending, idle
+
+        pending, idle = run(scenario())
+        self.assertTrue(pending)
+        self.assertFalse(idle)
+
+
 class FinishStopsLoopTests(unittest.TestCase):
     def test_finish_closes_turn_without_tools(self):
         cfg = Config(api_key="k")
