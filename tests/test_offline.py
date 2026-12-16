@@ -26,6 +26,7 @@ class FakeTransport:
 
     def __init__(self, server_events: list[dict] | None = None) -> None:
         self.sent: list[dict] = []
+        self.auto_ack_commit = True
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         for event in server_events or []:
             self._queue.put_nowait(json.dumps(event))
@@ -34,7 +35,10 @@ class FakeTransport:
         pass
 
     async def send(self, data: str) -> None:
-        self.sent.append(json.loads(data))
+        event = json.loads(data)
+        self.sent.append(event)
+        if self.auto_ack_commit and event.get("type") == "input_audio_buffer.commit":
+            self._queue.put_nowait(json.dumps({"type": "input_audio_buffer.committed"}))
 
     async def recv(self) -> str:
         return await self._queue.get()
@@ -418,6 +422,31 @@ class AutoContinueFlowTests(unittest.TestCase):
             and e["item"].get("type") == "message"
         )
         self.assertIn("调用下一个工具", msg["item"]["content"][0]["text"])
+
+
+class CommitAckOrderTests(unittest.TestCase):
+    def test_response_create_waits_for_commit_ack(self):
+        cfg = Config(api_key="k")
+
+        async def scenario():
+            transport, client = make_client(cfg, [], lambda n, a: {})
+            transport.auto_ack_commit = False
+            await client.start()
+            await client.append_audio(b"\x00" * 320)
+            task = asyncio.create_task(client._commit_and_respond())
+            await asyncio.sleep(0.05)
+            before = list(transport.types())
+            await transport._queue.put(json.dumps({"type": "input_audio_buffer.committed"}))
+            await asyncio.sleep(0.05)
+            after = list(transport.types())
+            await task
+            await client.close()
+            return before, after
+
+        before, after = run(scenario())
+        self.assertIn("input_audio_buffer.commit", before)
+        self.assertNotIn("response.create", before)
+        self.assertIn("response.create", after)
 
 
 class FinishStopsLoopTests(unittest.TestCase):

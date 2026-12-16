@@ -107,6 +107,8 @@ class RealtimeClient:
         self._input_audio_ready = asyncio.Event()
         self._audio_bytes_since_reset = 0
         self._audio_event = asyncio.Event()
+        self._commit_acked = asyncio.Event()
+        self._commit_acked.set()
         # 模型响应进行中（含刚发出 response.create 等待 response.created）时，服务端不接受图像追加
         self._active_responses: set[str] = set()
         self._pending_response = False
@@ -287,10 +289,20 @@ class RealtimeClient:
             if self._vad_speech_ms >= 200:
                 await self._commit_and_respond()
 
+    async def _commit_buffer_and_wait(self, timeout: float = 2.0) -> None:
+        """提交输入缓冲并等待服务端确认（input_audio_buffer.committed），
+        否则紧接着的 response.create 可能赶在用户消息创建前到达，模型会响应上一轮旧输入。"""
+        self._commit_acked.clear()
+        await self.send_event({"type": "input_audio_buffer.commit"})
+        try:
+            await asyncio.wait_for(self._commit_acked.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
+
     async def _commit_and_respond(self) -> None:
         if not self._input_audio_ready.is_set():
             return
-        await self.send_event({"type": "input_audio_buffer.commit"})
+        await self._commit_buffer_and_wait()
         await self.send_event({"type": "response.create"})
 
     async def _wait_images_allowed(self, timeout: float = 1.0) -> bool:
@@ -449,6 +461,7 @@ class RealtimeClient:
                 self._error = str(err)
             self._log(f"[error] {self._error}")
             self._failed.set()
+            self._commit_acked.set()
             if self._pending_response:
                 self._pending_response = False
                 self._refresh_response_idle()
@@ -461,6 +474,7 @@ class RealtimeClient:
             self._input_audio_ready.clear()
             self._audio_bytes_since_reset = 0
             self._audio_event.clear()
+            self._commit_acked.set()
         elif kind == "response.created":
             response = event.get("response") or {}
             rid = str(response.get("id") or event.get("response_id") or "")
@@ -573,7 +587,7 @@ class RealtimeClient:
                 self._request_frame()
             await self._wait_new_image(base, 1.5)
             if await self._wait_audio_bytes(8000, 1.0):
-                await self.send_event({"type": "input_audio_buffer.commit"})
+                await self._commit_buffer_and_wait()
             await self.send_event(
                 {
                     "type": "conversation.item.create",
@@ -687,7 +701,7 @@ class RealtimeClient:
                 #    （音频缓冲太小会被服务端拒绝：'buffer too small, or have no audio'）
                 has_audio = await self._wait_audio_bytes(8000, 1.5)  # 约 500ms 的 16k PCM 缓冲
                 if has_audio:
-                    await self.send_event({"type": "input_audio_buffer.commit"})
+                    await self._commit_buffer_and_wait()
                 elif self._cfg.log_events:
                     self._log("[跳过] 音频缓冲不足，未提交图像")
             # 5) 触发模型继续
