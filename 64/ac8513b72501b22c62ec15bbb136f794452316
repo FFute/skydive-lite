@@ -1,0 +1,20 @@
+.env.example
+  h_a1f200e15ba05d 18
+config.py
+  h_a1f200e15ba05d 73,100
+realtime.py
+  h_a1f200e15ba05d 182-183,277,576
+tests/test_offline.py
+  h_a1f200e15ba05d 305,309,311-312
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.7",
+  "base_commit_sha": "64ac8513b72501b22c62ec15bbb136f794452316",
+  "prompts": {},
+  "humans": {
+    "h_a1f200e15ba05d": {
+      "author": "FFute <8198810+FFute@users.noreply.github.com>"
+    }
+  }
+}
