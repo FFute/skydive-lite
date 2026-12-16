@@ -1,0 +1,16 @@
+capture.py
+  h_a1f200e15ba05d 81-84,90-98
+tools.py
+  h_a1f200e15ba05d 165-167
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.7",
+  "base_commit_sha": "8d62d0e16ff79a39633791573f65dd4fda5e6f22",
+  "prompts": {},
+  "humans": {
+    "h_a1f200e15ba05d": {
+      "author": "FFute <8198810+FFute@users.noreply.github.com>"
+    }
+  }
+}
