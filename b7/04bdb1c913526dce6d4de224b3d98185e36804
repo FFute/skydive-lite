@@ -1,0 +1,16 @@
+realtime.py
+  h_a1f200e15ba05d 131,133-134,390-394,476,491,496,518-519,524-525,531-534,539-555,632-633
+tests/test_offline.py
+  h_a1f200e15ba05d 423-467
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.7",
+  "base_commit_sha": "b704bdb1c913526dce6d4de224b3d98185e36804",
+  "prompts": {},
+  "humans": {
+    "h_a1f200e15ba05d": {
+      "author": "FFute <8198810+FFute@users.noreply.github.com>"
+    }
+  }
+}
