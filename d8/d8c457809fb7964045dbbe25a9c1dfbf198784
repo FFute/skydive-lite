@@ -1,0 +1,24 @@
+.gitignore
+  h_a1f200e15ba05d 20-21
+README.md
+  h_a1f200e15ba05d 163-167
+config.py
+  h_a1f200e15ba05d 84,102
+main.py
+  h_a1f200e15ba05d 10,12,37-38,63-64,117,150,247-322,325,327,330-331
+realtime.py
+  h_a1f200e15ba05d 19,93,106,122-123,215-219,309-313,320,337-340,347,477-481,483-489,693-695,697-698,751-752,754,780-781,787-788,790-793,795-833,844-868
+tests/test_offline.py
+  h_a1f200e15ba05d 332
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.7",
+  "base_commit_sha": "d8d8c457809fb7964045dbbe25a9c1dfbf198784",
+  "prompts": {},
+  "humans": {
+    "h_a1f200e15ba05d": {
+      "author": "FFute <8198810+FFute@users.noreply.github.com>"
+    }
+  }
+}
