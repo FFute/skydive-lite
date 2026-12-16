@@ -1,0 +1,38 @@
+.env.example
+  h_8af40c906eb136 1-20
+.gitignore
+  h_8af40c906eb136 1-19
+README.md
+  h_8af40c906eb136 1-155
+actions.py
+  h_8af40c906eb136 1-227
+capture.py
+  h_8af40c906eb136 1-187
+config.py
+  h_8af40c906eb136 1-76
+main.py
+  h_8af40c906eb136 1-224
+overlay.py
+  h_8af40c906eb136 1-100
+pumps.py
+  h_8af40c906eb136 1-140
+realtime.py
+  h_8af40c906eb136 1-580
+requirements.txt
+  h_8af40c906eb136 1-8
+tests/test_offline.py
+  h_8af40c906eb136 1-545
+tools.py
+  h_8af40c906eb136 1-206
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.7",
+  "base_commit_sha": "40eb66c1b09d0f83774b78bacd696ac00669d215",
+  "prompts": {},
+  "humans": {
+    "h_8af40c906eb136": {
+      "author": "m00853953 <maligang1@huawei.com>"
+    }
+  }
+}
