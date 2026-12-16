@@ -1,0 +1,580 @@
+"""Qwen-Omni Realtime（WebSocket）协议客户端。
+
+事件流程（官方文档口径）：
+  连接 → 收 session.created → 发 session.update → 收 session.updated → 之后才发输入
+  音频：input_audio_buffer.append   （16k PCM，base64）
+  图像：input_image_buffer.append   （JPG，≤500KB，≤2 张/秒，且必须先发过音频）
+  工具：服务端下发 function call → 客户端执行 → conversation.item.create(function_call_output)
+        → response.create 让模型继续
+
+注意：服务端事件的字段名以官方"服务端事件"文档为准，不同模型版本可能有差异。
+用 --log-events 打印原始事件，方便对照文档校正本文件里的解析逻辑。
+"""
+from __future__ import annotations
+
+import array
+import asyncio
+import base64
+import json
+import math
+import sys
+import uuid
+from typing import Any, Callable
+
+from config import Config
+from tools import SCREEN_TOOLS, SYSTEM_PROMPT
+
+
+def _event_id() -> str:
+    return "evt_" + uuid.uuid4().hex[:16]
+
+
+class WebsocketsTransport:
+    """真实的 WebSocket 传输（延迟导入 websockets，缺依赖时不影响离线测试）。"""
+
+    def __init__(self, url: str, api_key: str, model: str) -> None:
+        sep = "&" if "?" in url else "?"
+        self.url = f"{url}{sep}model={model}"
+        self.headers = {"Authorization": f"Bearer {api_key}"}
+        self._ws = None
+        self._cm = None
+
+    async def connect(self) -> None:
+        import websockets
+
+        kwargs: dict[str, Any] = {"max_size": None, "ping_interval": 20, "ping_timeout": 20}
+        try:
+            self._cm = websockets.connect(self.url, additional_headers=self.headers, **kwargs)
+        except TypeError:  # 老版本参数名是 extra_headers
+            self._cm = websockets.connect(self.url, extra_headers=self.headers, **kwargs)
+        self._ws = await self._cm.__aenter__()
+
+    async def send(self, data: str) -> None:
+        await self._ws.send(data)
+
+    async def recv(self) -> str:
+        return await self._ws.recv()
+
+    async def close(self) -> None:
+        if self._cm is not None:
+            await self._cm.__aexit__(None, None, None)
+            self._cm = None
+            self._ws = None
+
+
+class RealtimeClient:
+    def __init__(
+        self,
+        cfg: Config,
+        transport: Any,
+        on_tool_call: Callable[[str, dict[str, Any]], Any],
+        on_audio: Callable[[bytes], None] | None = None,
+        logger: Callable[..., None] = print,
+    ) -> None:
+        self._cfg = cfg
+        self._t = transport
+        self._on_tool_call = on_tool_call
+        self._on_audio = on_audio
+        self._ready = asyncio.Event()
+        self._created = asyncio.Event()
+        self._closed = asyncio.Event()
+        self._failed = asyncio.Event()
+        self._error: str | None = None
+        self._log = logger if logger is not None else (lambda *a, **k: print(*a, flush=True))
+        self._send_lock = asyncio.Lock()
+        # 服务端要求：当前输入缓冲里必须先有音频，才能追加图像。
+        # 新建对话项 / 触发响应 / 提交清空输入缓冲之后，缓冲会重新开始，需要再发一段音频。
+        self._input_audio_ready = asyncio.Event()
+        self._audio_bytes_since_reset = 0
+        self._audio_event = asyncio.Event()
+        # 模型响应进行中（含刚发出 response.create 等待 response.created）时，服务端不接受图像追加
+        self._active_responses: set[str] = set()
+        self._pending_response = False
+        self._response_idle = asyncio.Event()
+        self._response_idle.set()
+        self._pending_outputs: list[tuple[str, str]] = []
+        self._flush_task: asyncio.Task[None] | None = None
+        self._image_count = 0
+        self._image_cond = asyncio.Condition()
+        self._request_frame: Callable[[], None] | None = None
+        self._reader: asyncio.Task[None] | None = None
+        # 本地 VAD 状态（turn_detection=None 时使用）
+        self._vad_speaking = False
+        self._vad_speech_ms = 0
+        self._vad_silence_ms = 0
+        self._vad_loud_chunks = 0
+        self._noise_floor = 120.0
+        self._calls: dict[str, dict[str, str]] = {}
+        self._handled: set[str] = set()
+        self._text = ""
+
+    # ---------------- 生命周期 ----------------
+    async def start(self) -> None:
+        await self._t.connect()
+        self._reader = asyncio.create_task(self._read_loop())
+
+    async def _wait_event(self, event: asyncio.Event, timeout: float, what: str) -> None:
+        """等某个服务端事件；期间收到 error 或连接断开就立刻报错，不干等到超时。"""
+        if event.is_set():
+            return
+        if self._error:
+            raise RuntimeError(f"服务端返回错误: {self._error}")
+        ev_task = asyncio.create_task(event.wait())
+        fail_task = asyncio.create_task(self._failed.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {ev_task, fail_task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            if event.is_set():
+                return
+            if self._error:
+                raise RuntimeError(f"服务端返回错误: {self._error}")
+            if not done:
+                raise asyncio.TimeoutError(f"等待 {what} 超时（{timeout:g}s）")
+            raise RuntimeError(f"连接在收到 {what} 前已断开")
+        finally:
+            for task in (ev_task, fail_task):
+                task.cancel()
+            await asyncio.gather(ev_task, fail_task, return_exceptions=True)
+
+    async def wait_ready(self, timeout: float = 20.0) -> None:
+        await self._wait_event(self._ready, timeout, "session.updated")
+
+    async def wait_created(self, timeout: float = 15.0) -> None:
+        """协议要求：收到 session.created 之后才能发 session.update。"""
+        await self._wait_event(self._created, timeout, "session.created")
+
+    async def wait_closed(self) -> None:
+        """读循环结束（服务端关闭或网络断开）时返回。"""
+        await self._closed.wait()
+
+    def set_frame_requester(self, fn: Callable[[], None] | None) -> None:
+        """注册“立刻抓一帧最新画面”的回调（工具执行后用来让模型看到新画面）。"""
+        self._request_frame = fn
+
+    async def close(self) -> None:
+        if self._reader:
+            self._reader.cancel()
+            try:
+                await self._reader
+            except (asyncio.CancelledError, Exception):
+                pass
+        await self._t.close()
+
+    # ---------------- 发送 ----------------
+    _INPUT_RESET_EVENTS = frozenset(
+        {
+            "conversation.item.create",
+            "response.create",
+            "response.cancel",
+            "input_audio_buffer.commit",
+            "input_audio_buffer.clear",
+        }
+    )
+
+    async def send_event(self, event: dict[str, Any]) -> None:
+        event.setdefault("event_id", _event_id())
+        payload = json.dumps(event, ensure_ascii=False)
+        kind = event.get("type", "")
+        async with self._send_lock:
+            await self._t.send(payload)
+            if kind == "input_audio_buffer.append":
+                self._input_audio_ready.set()
+                self._audio_bytes_since_reset += len(event.get("audio", "")) * 3 // 4
+                self._audio_event.set()
+            elif kind in self._INPUT_RESET_EVENTS:
+                self._input_audio_ready.clear()
+                self._audio_bytes_since_reset = 0
+                self._audio_event.clear()
+            if kind == "response.create":
+                self._pending_response = True
+                self._refresh_response_idle()
+
+    def _refresh_response_idle(self) -> None:
+        if self._active_responses or self._pending_response:
+            self._response_idle.clear()
+        else:
+            self._response_idle.set()
+
+    async def configure(self) -> None:
+        # 字段口径对齐 Qwen-Omni-Realtime 官方文档（qwen3.8-omni-flash-realtime）：
+        # 没有 input_modalities / tool_choice 这两个 OpenAI 风格字段，传了会被判为
+        # invalid_request_error 而不回 session.updated；音色与音频格式走 audio.*。
+        session: dict[str, Any] = {
+            "modalities": list(self._cfg.output_modalities),
+            "audio": {
+                "input": {
+                    "format": {
+                        "type": "pcm",
+                        "sample_rate": self._cfg.audio_sample_rate,
+                    }
+                },
+                "output": {
+                    "format": {"type": "pcm"},
+                    "voice": self._cfg.voice,
+                },
+            },
+            "input_audio_transcription": {"model": "qwen3-asr-flash-realtime"},
+            "turn_detection": (
+                None
+                if self._cfg.turn_detection in (None, "", "manual")
+                else {"type": self._cfg.turn_detection}
+            ),
+            "tools": SCREEN_TOOLS,
+            "instructions": SYSTEM_PROMPT,
+        }
+        await self.send_event({"type": "session.update", "session": session})
+
+    async def append_audio(self, pcm: bytes) -> None:
+        await self.send_event(
+            {"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm).decode()}
+        )
+        await self._feed_vad(pcm)
+
+    async def _feed_vad(self, pcm: bytes) -> None:
+        """本地能量 VAD：turn_detection=None（manual）时，用户说完一句后自己 commit + response.create。"""
+        if self._cfg.turn_detection not in (None, "", "manual"):
+            return
+        rms = _pcm_rms(pcm)
+        n_samples = len(pcm) // 2
+        chunk_ms = n_samples * 1000 / max(self._cfg.audio_sample_rate, 1)
+        threshold = max(240.0, self._noise_floor * 3.0 + 80.0)
+        if not self._vad_speaking:
+            self._noise_floor = 0.95 * self._noise_floor + 0.05 * min(rms, 2000.0)
+            if rms > threshold:
+                self._vad_loud_chunks += 1
+                if self._vad_loud_chunks >= 2:
+                    self._vad_speaking = True
+                    self._vad_speech_ms = 0
+                    self._vad_silence_ms = 0
+                    self._log("[语音] 开始")
+                    if self._active_responses:
+                        asyncio.create_task(self.cancel_response())
+            else:
+                self._vad_loud_chunks = 0
+            return
+        self._vad_speech_ms += chunk_ms
+        if rms < threshold * 0.7:
+            self._vad_silence_ms += chunk_ms
+        else:
+            self._vad_silence_ms = 0
+        if self._vad_silence_ms >= 800:
+            self._vad_speaking = False
+            self._log("[语音] 结束")
+            if self._vad_speech_ms >= 200:
+                await self._commit_and_respond()
+
+    async def _commit_and_respond(self) -> None:
+        if not self._input_audio_ready.is_set():
+            return
+        await self.send_event({"type": "input_audio_buffer.commit"})
+        await self.send_event({"type": "response.create"})
+
+    async def _wait_images_allowed(self, timeout: float = 1.0) -> bool:
+        """等“当前有音频且不在响应中”这个条件成立，超时返回 False。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            if self._response_idle.is_set() and self._input_audio_ready.is_set():
+                return True
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            waiters = []
+            if not self._response_idle.is_set():
+                waiters.append(asyncio.create_task(self._response_idle.wait()))
+            if not self._input_audio_ready.is_set():
+                waiters.append(asyncio.create_task(self._input_audio_ready.wait()))
+            if not waiters:
+                return True
+            try:
+                done, pending = await asyncio.wait(
+                    waiters, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                for task in waiters:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
+
+    async def append_image(self, jpeg: bytes) -> bool:
+        """追加一帧图像；必须“不在响应中且当前输入缓冲已有音频”，否则等一会儿，等不到就跳过。"""
+        if not await self._wait_images_allowed(1.0):
+            if self._cfg.log_events:
+                self._log("[跳过] 模型响应中或缓冲里还没有音频，跳过这帧图像")
+            return False
+        event = {
+            "type": "input_image_buffer.append",
+            "event_id": _event_id(),
+            "image": base64.b64encode(jpeg).decode(),
+        }
+        payload = json.dumps(event, ensure_ascii=False)
+        async with self._send_lock:
+            # 等锁期间可能有新的重置事件发出，再确认一次
+            if not (self._response_idle.is_set() and self._input_audio_ready.is_set()):
+                return False
+            await self._t.send(payload)
+        async with self._image_cond:
+            self._image_count += 1
+            self._image_cond.notify_all()
+        return True
+
+    async def _wait_audio_bytes(self, min_bytes: int, timeout: float) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while self._audio_bytes_since_reset < min_bytes:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            self._audio_event.clear()
+            if self._audio_bytes_since_reset >= min_bytes:
+                return True
+            try:
+                await asyncio.wait_for(self._audio_event.wait(), remaining)
+            except asyncio.TimeoutError:
+                return False
+        return True
+
+    async def _wait_new_image(self, after_count: int, timeout: float) -> bool:
+        async with self._image_cond:
+            try:
+                await asyncio.wait_for(
+                    self._image_cond.wait_for(lambda: self._image_count > after_count),
+                    timeout,
+                )
+                return True
+            except asyncio.TimeoutError:
+                return False
+
+    async def say(self, text: str) -> None:
+        """用文字下指令（等价于用户说了一句话）。"""
+        await self.send_event(
+            {
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            }
+        )
+        await self.send_event({"type": "response.create"})
+
+    async def cancel_response(self) -> None:
+        try:
+            await self.send_event({"type": "response.cancel"})
+        except Exception:
+            pass
+
+    async def finish(self) -> None:
+        try:
+            await self.send_event({"type": "session.finish"})
+        except Exception:
+            pass
+
+    # ---------------- 接收 ----------------
+    async def _read_loop(self) -> None:
+        try:
+            while True:
+                raw = await self._t.recv()
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", "ignore")
+                if self._cfg.log_events:
+                    self._log("[evt]", raw[:600])
+                try:
+                    event = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                await self._dispatch(event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._log(f"[ws] 连接结束: {type(exc).__name__}: {exc}")
+        finally:
+            self._failed.set()
+            self._closed.set()
+
+    async def _dispatch(self, event: dict[str, Any]) -> None:
+        kind = event.get("type", "")
+
+        if kind == "session.created":
+            self._log("[session] 已连接")
+            self._created.set()
+        elif kind == "session.updated":
+            self._log("[session] 配置已生效")
+            self._ready.set()
+        elif kind == "error":
+            err = event.get("error", event)
+            if isinstance(err, dict):
+                detail = ", ".join(
+                    f"{k}={err[k]}" for k in ("type", "code", "message", "param") if k in err
+                )
+                self._error = detail or json.dumps(err, ensure_ascii=False)
+            else:
+                self._error = str(err)
+            self._log(f"[error] {self._error}")
+            self._failed.set()
+            if self._pending_response:
+                self._pending_response = False
+                self._refresh_response_idle()
+        elif kind == "input_audio_buffer.speech_started":
+            self._log("[语音] 开始")
+        elif kind == "input_audio_buffer.speech_stopped":
+            self._log("[语音] 结束")
+        elif kind in ("input_audio_buffer.committed", "input_audio_buffer.cleared"):
+            # 服务端提交/清空输入缓冲后，图像缓冲需要等新的音频先到
+            self._input_audio_ready.clear()
+            self._audio_bytes_since_reset = 0
+            self._audio_event.clear()
+        elif kind == "response.created":
+            response = event.get("response") or {}
+            rid = str(response.get("id") or event.get("response_id") or "")
+            if rid:
+                self._active_responses.add(rid)
+            else:
+                self._active_responses.add("<active>")
+            self._pending_response = False
+            self._refresh_response_idle()
+        elif kind == "response.done":
+            response = event.get("response") or {}
+            rid = str(response.get("id") or event.get("response_id") or "")
+            if rid:
+                self._active_responses.discard(rid)
+                if not self._active_responses and rid not in ("<active>",):
+                    self._active_responses.discard("<active>")
+            else:
+                self._active_responses.clear()
+            # 响应结束后保守起见再等一段新音频，再放行图像
+            self._input_audio_ready.clear()
+            self._refresh_response_idle()
+            self._schedule_flush()
+        elif kind == "conversation.item.input_audio_transcription.completed":
+            self._log(f"[听到] {event.get('transcript', '')}")
+        elif kind in ("response.text.delta", "response.audio_transcript.delta"):
+            delta = event.get("delta", "")
+            if delta:
+                self._text += delta
+                print(delta, end="", flush=True)
+        elif kind == "response.audio.delta":
+            if self._on_audio:
+                self._on_audio(base64.b64decode(event.get("delta", "")))
+        elif kind == "response.output_item.added":
+            item = event.get("item", {})
+            if item.get("type") == "function_call":
+                key = item.get("call_id") or item.get("id") or ""
+                self._calls[key] = {"name": item.get("name", ""), "args": ""}
+        elif kind == "response.function_call_arguments.delta":
+            key = _call_key(event)
+            call = self._calls.setdefault(key, {"name": "", "args": ""})
+            call["args"] += event.get("delta", "")
+        elif kind == "response.function_call_arguments.done":
+            key = _call_key(event)
+            call = self._calls.get(key, {})
+            name = event.get("name") or call.get("name", "")
+            args = event.get("arguments") or call.get("args", "")
+            await self._handle_call(key, name, args)
+        elif kind == "response.output_item.done":
+            item = event.get("item", {})
+            if item.get("type") == "function_call":
+                key = item.get("call_id") or item.get("id") or ""
+                await self._handle_call(key, item.get("name", ""), item.get("arguments", ""))
+        elif kind == "response.done":
+            if self._text:
+                print()
+                self._text = ""
+
+    async def _handle_call(self, call_id: str, name: str, raw_args: Any) -> None:
+        if not name or (call_id and call_id in self._handled):
+            return
+        if call_id:
+            self._handled.add(call_id)
+        if isinstance(raw_args, str):
+            try:
+                args = json.loads(raw_args or "{}")
+            except json.JSONDecodeError:
+                args = {}
+        else:
+            args = raw_args or {}
+
+        self._log(f"[工具] {name}({args})")
+        result = self._on_tool_call(name, args)
+        if asyncio.iscoroutine(result):
+            result = await result
+
+        self._pending_outputs.append(
+            (call_id, json.dumps(result, ensure_ascii=False))
+        )
+        self._schedule_flush()
+
+    def _schedule_flush(self) -> None:
+        if not self._pending_outputs:
+            return
+        if self._flush_task is not None and not self._flush_task.done():
+            return
+        self._flush_task = asyncio.create_task(self._flush_outputs())
+
+    async def _flush_outputs(self) -> None:
+        """等当前响应结束后回传工具结果；先发一帧新画面再触发下一轮，保证模型能看到操作后的屏幕。"""
+        try:
+            # 1) 等模型当前响应结束（避免和旧响应重叠、也才能发图像）
+            if not self._response_idle.is_set():
+                try:
+                    await asyncio.wait_for(self._response_idle.wait(), 10.0)
+                except asyncio.TimeoutError:
+                    self._pending_response = False
+                    self._active_responses.clear()
+                    self._refresh_response_idle()
+            outputs, self._pending_outputs = self._pending_outputs, []
+            # 2) 回传工具结果
+            for call_id, output in outputs:
+                await self.send_event(
+                    {
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "function_call_output",
+                            "call_id": call_id,
+                            "output": output,
+                        },
+                    }
+                )
+            # 3) 抓一帧操作后的最新画面并等它发出去（稍等一下，避免界面还没刷新/录屏卡顿）
+            await asyncio.sleep(0.15)
+            base = self._image_count
+            if self._request_frame is not None:
+                self._request_frame()
+            await self._wait_new_image(base, 2.0)
+            # 4) 提交音频+图像缓冲，让这帧画面进入对话上下文
+            #    （音频缓冲太小会被服务端拒绝：'buffer too small, or have no audio'）
+            has_audio = await self._wait_audio_bytes(8000, 1.5)  # 约 500ms 的 16k PCM 缓冲
+            if has_audio:
+                await self.send_event({"type": "input_audio_buffer.commit"})
+            elif self._cfg.log_events:
+                self._log("[跳过] 音频缓冲不足，未提交图像")
+            # 5) 触发模型继续
+            await self.send_event({"type": "response.create"})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._log(f"[flush] 回传工具结果失败: {type(exc).__name__}: {exc}")
+        finally:
+            self._flush_task = None
+            if self._pending_outputs:
+                self._schedule_flush()
+
+
+def _pcm_rms(pcm: bytes) -> float:
+    """16-bit 单声道 PCM 的能量（RMS），用于本地 VAD。"""
+    if len(pcm) < 2:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) // 2 * 2])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    total = 0
+    for s in samples:
+        total += s * s
+    return math.sqrt(total / len(samples))
+
+
+def _call_key(event: dict[str, Any]) -> str:
+    return str(event.get("call_id") or event.get("item_id") or event.get("id") or "")

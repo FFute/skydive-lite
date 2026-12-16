@@ -1,0 +1,8 @@
+websockets>=12,<16
+mss>=9
+Pillow>=10
+pyautogui>=0.9.54
+pyperclip>=1.8
+sounddevice>=0.4.6
+numpy>=1.26
+pynput>=1.7.6

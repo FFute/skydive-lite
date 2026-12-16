@@ -1,0 +1,224 @@
+"""Skydive-lite demo：实时屏幕视频流 + 语音 → 国产 Omni 模型 → 直接操作 Windows 电脑。
+
+用法见 README.md。
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+import time
+
+from actions import ActionExecutor
+from capture import AudioPlayer, FakeMicSource, FakeScreenSource, MicSource, ScreenSource
+from config import Config
+from overlay import Overlay
+from pumps import AudioPump, ScreenPump
+from realtime import RealtimeClient, WebsocketsTransport
+
+
+def parse_args(argv: list[str]) -> tuple[Config, str, bool]:
+    p = argparse.ArgumentParser(description="Skydive-lite：语音 + 屏幕视频流实时操控电脑")
+    p.add_argument("--dry-run", action="store_true", help="只打印动作，不真的动鼠标键盘")
+    p.add_argument("--confirm-all", action="store_true", help="每个动作前在终端确认")
+    p.add_argument("--fake", action="store_true", help="用假屏幕/假麦克风（不碰真实设备）")
+    p.add_argument("--say", default="", help="开场用文字下指令（不用麦克风也能测）")
+    p.add_argument("--fps", type=float, default=None, help="屏幕帧率，官方上限 2")
+    p.add_argument("--max-width", type=int, default=None, help="送进模型的画面最大宽度")
+    p.add_argument("--monitor", type=int, default=None, help="mss 显示器索引，1=主屏")
+    p.add_argument("--coord-space", choices=["auto", "image", "normalized", "screen"], default=None)
+    p.add_argument("--ws-url", default=None, help="Realtime WebSocket 地址")
+    p.add_argument("--model", default=None)
+    p.add_argument("--play-audio", action="store_true", help="播放模型语音（建议戴耳机）")
+    p.add_argument("--log-events", action="store_true", help="打印原始服务端事件，排查协议用")
+    p.add_argument("--no-diff", action="store_true", help="关闭帧差，屏幕没变也照发")
+    a = p.parse_args(argv)
+
+    cfg = Config.from_env()
+    if a.dry_run:
+        cfg.dry_run = True
+    if a.confirm_all:
+        cfg.confirm_all = True
+    if a.fake:
+        cfg.fake = True
+    if a.fps is not None:
+        cfg.fps = a.fps
+    if a.max_width is not None:
+        cfg.max_width = a.max_width
+    if a.monitor is not None:
+        cfg.monitor = a.monitor
+    if a.coord_space:
+        cfg.coord_space = a.coord_space
+    if a.ws_url:
+        cfg.ws_url = a.ws_url
+    if a.model:
+        cfg.model = a.model
+    if a.log_events:
+        cfg.log_events = True
+    if a.no_diff:
+        cfg.frame_diff_threshold = 0
+    return cfg, a.say, a.play_audio
+
+
+def get_screen_size(cfg: Config) -> tuple[int, int]:
+    if cfg.fake:
+        return 1920, 1080
+    import mss
+
+    with mss.MSS() as sct:
+        mon = sct.monitors[cfg.monitor]
+        return int(mon["width"]), int(mon["height"])
+
+
+class AbortWatcher:
+    """双击 Esc 立即中止（pynput 全局键盘监听）。"""
+
+    def __init__(self, on_abort) -> None:
+        self._on_abort = on_abort
+        self._last = 0.0
+
+    def start(self) -> None:
+        from pynput import keyboard
+
+        def on_press(key) -> None:
+            if key != keyboard.Key.esc:
+                return
+            now = time.monotonic()
+            if now - self._last < 0.5:
+                self._last = 0.0
+                self._on_abort()
+            else:
+                self._last = now
+
+        listener = keyboard.Listener(on_press=on_press)
+        listener.daemon = True
+        listener.start()
+
+
+async def amain(cfg: Config, say: str, play_audio: bool) -> None:
+    if not cfg.api_key:
+        print("缺少 DASHSCOPE_API_KEY（见 README / .env.example）", file=sys.stderr)
+        return
+    if not cfg.ws_url:
+        print(
+            "缺少 DASHSCOPE_WS_URL：请设置业务空间专属地址 "
+            "wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime "
+            "（旧型号可用 wss://dashscope.aliyuncs.com/api-ws/v1/realtime）",
+            file=sys.stderr,
+        )
+        return
+
+    screen_size = get_screen_size(cfg)
+    print(f"屏幕分辨率 {screen_size[0]}x{screen_size[1]}，坐标空间 {cfg.coord_space}")
+    overlay = None if cfg.fake else Overlay()
+    if overlay:
+        overlay.start()
+
+    executor = ActionExecutor(cfg, screen_size, overlay=overlay)
+    player = AudioPlayer() if play_audio else None
+    if player:
+        player.start()
+
+    transport = WebsocketsTransport(cfg.ws_url, cfg.api_key, cfg.model)
+    client = RealtimeClient(
+        cfg,
+        transport,
+        on_tool_call=lambda name, args: executor.execute(name, args),
+        on_audio=player.write if player else None,
+    )
+
+    gate = asyncio.Event()  # 发过音频之后才允许发图像
+
+    audio_source = FakeMicSource(cfg.audio_sample_rate, cfg.audio_chunk_ms) if cfg.fake else MicSource(
+        cfg.audio_sample_rate, cfg.audio_chunk_ms
+    )
+    screen_source = (
+        FakeScreenSource() if cfg.fake else ScreenSource(
+            cfg.monitor, cfg.max_width, cfg.jpeg_quality, cfg.max_image_bytes
+        )
+    )
+
+    audio_pump = AudioPump(audio_source, client.append_audio, on_first_chunk=gate.set)
+
+    last_geom = [screen_size[0], screen_size[1], 0, 0]
+
+    async def send_frame(frame) -> bool:
+        executor.set_frame_size(frame.width, frame.height)
+        geom = (
+            frame.screen_width,
+            frame.screen_height,
+            getattr(frame, "screen_left", 0),
+            getattr(frame, "screen_top", 0),
+        )
+        executor.set_screen_geometry(*geom)
+        if geom != tuple(last_geom):
+            print(f"[屏幕] 分辨率/显示器变化: {geom[0]}x{geom[1]} 偏移({geom[2]},{geom[3]})")
+            last_geom[:] = list(geom)
+        return await client.append_image(frame.jpeg)
+
+    screen_pump = ScreenPump(
+        screen_source,
+        send_frame,
+        fps=min(cfg.fps, 2.0),
+        diff_threshold=cfg.frame_diff_threshold,
+        audio_gate=gate,
+    )
+    client.set_frame_requester(screen_pump.force_next)
+
+    def abort() -> None:
+        executor.abort()
+        print("\n[中止] 已停止执行动作")
+        asyncio.create_task(client.cancel_response())
+
+    if not cfg.fake:
+        AbortWatcher(abort).start()
+
+    print(f"连接 {cfg.ws_url} (model={cfg.model}) ...")
+    try:
+        await client.start()
+        await client.wait_created()
+        await client.configure()
+        await client.wait_ready()
+    except Exception as exc:
+        print(f"\n[握手失败] {type(exc).__name__}: {exc}", file=sys.stderr)
+        print("可加 --log-events 打印服务端原始事件；核对域名/模型/API Key 与业务空间。",
+              file=sys.stderr)
+        if player:
+            player.stop()
+        await client.close()
+        return
+    print("就绪。直接说话，或用 --say 下指令；双击 Esc 中止，Ctrl+C 退出。")
+    if cfg.dry_run:
+        print("!! dry-run 模式：只会打印动作，不会真的操作电脑")
+
+    tasks = [
+        asyncio.create_task(audio_pump.run(), name="audio"),
+        asyncio.create_task(screen_pump.run(), name="screen"),
+    ]
+    if say:
+        await client.say(say)
+
+    try:
+        await client.wait_closed()  # 读循环结束即退出
+    except asyncio.CancelledError:
+        pass
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if player:
+            player.stop()
+        await client.finish()
+        await client.close()
+
+
+def main(argv: list[str] | None = None) -> None:
+    cfg, say, play_audio = parse_args(list(sys.argv[1:] if argv is None else argv))
+    try:
+        asyncio.run(amain(cfg, say, play_audio))
+    except KeyboardInterrupt:
+        print("\n退出")
+
+
+if __name__ == "__main__":
+    main()

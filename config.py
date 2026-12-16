@@ -1,0 +1,76 @@
+"""集中配置：环境变量 + 命令行都往这里汇。"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    v = os.getenv(name)
+    if v is None:
+        return default
+    return v.strip().lower() in ("1", "true", "yes", "on")
+
+
+@dataclass
+class Config:
+    # ---- 模型 / 连接 ----
+    api_key: str = ""
+    # 通过环境变量 DASHSCOPE_WS_URL 配置，不在仓库里保存个人/业务空间地址。
+    # 业务空间专属域名形如：
+    #   wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime
+    # 旧型号也可用通用域名：
+    #   wss://dashscope.aliyuncs.com/api-ws/v1/realtime
+    ws_url: str = ""
+
+    model: str = "qwen3.8-omni-flash-realtime"
+    voice: str = "Tina"
+    # 只输出文本，避免模型语音回放被麦克风录进去造成误触发 VAD
+    output_modalities: tuple[str, ...] = ("text",)
+    # None / "manual" = 关闭服务端 VAD，由客户端本地 VAD 决定何时 commit + response.create。
+    # 原因：server_vad 模式会丢弃静音音频，工具调用后想提交最新截图时
+    # input_audio_buffer.commit 会报 "buffer too small, or have no audio"。
+    turn_detection: str | None = None  # None | "manual" | "server_vad" | "semantic_vad"
+
+    # ---- 屏幕 ----
+    monitor: int = 1  # mss 的 monitors 索引，1 = 主屏
+    fps: float = 2.0  # 官方限制 ≤2 张/秒
+    max_width: int = 1280
+    jpeg_quality: int = 70
+    max_image_bytes: int = 190_000  # 官方建议 Base64 前不超过 190KB（Base64 后 ≤256KB）
+    frame_diff_threshold: float = 1.5  # 帧差均值阈值(0-255)，<=0 表示不做差分
+
+    # ---- 麦克风 ----
+    audio_sample_rate: int = 16_000
+    audio_chunk_ms: int = 100
+
+    # ---- 执行 ----
+    dry_run: bool = False  # 只打印动作，不真的注入鼠标键盘
+    confirm_all: bool = False  # 每个动作前在终端确认
+    coord_space: str = "auto"  # auto | image | normalized | screen
+
+    # ---- 调试 ----
+    log_events: bool = False
+    fake: bool = False  # 用假屏幕/假麦克风，不碰真实设备
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        return cls(
+            api_key=os.getenv("DASHSCOPE_API_KEY", ""),
+            ws_url=os.getenv("DASHSCOPE_WS_URL", cls.ws_url),
+            model=os.getenv("SKYDIVE_MODEL", cls.model),
+            voice=os.getenv("SKYDIVE_VOICE", cls.voice),
+            fps=float(os.getenv("SKYDIVE_FPS", cls.fps)),
+            max_width=int(os.getenv("SKYDIVE_MAX_WIDTH", cls.max_width)),
+            monitor=int(os.getenv("SKYDIVE_MONITOR", cls.monitor)),
+            coord_space=os.getenv("SKYDIVE_COORD_SPACE", cls.coord_space),
+            dry_run=_env_bool("SKYDIVE_DRY_RUN"),
+            confirm_all=_env_bool("SKYDIVE_CONFIRM_ALL"),
+            log_events=_env_bool("SKYDIVE_LOG_EVENTS"),
+            fake=_env_bool("SKYDIVE_FAKE"),
+            turn_detection=(
+                None
+                if os.getenv("SKYDIVE_TURN_DETECTION", "").strip().lower() in ("", "manual", "none")
+                else os.getenv("SKYDIVE_TURN_DETECTION")
+            ),
+        )
