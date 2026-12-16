@@ -1,0 +1,22 @@
+.env.example
+  h_a1f200e15ba05d 18-19
+README.md
+  h_a1f200e15ba05d 72
+capture.py
+  h_a1f200e15ba05d 5,193,198-201,208-220,223-234,237-240,245-246
+config.py
+  h_a1f200e15ba05d 57,102
+main.py
+  h_a1f200e15ba05d 33,61-64,132,155-162
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.7",
+  "base_commit_sha": "270d860cd0ee20ab588ab992718f5d2cf764d32f",
+  "prompts": {},
+  "humans": {
+    "h_a1f200e15ba05d": {
+      "author": "FFute <8198810+FFute@users.noreply.github.com>"
+    }
+  }
+}
