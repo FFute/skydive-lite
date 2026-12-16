@@ -397,7 +397,18 @@ class RealtimeClient:
     async def _dispatch(self, event: dict[str, Any]) -> None:
         kind = event.get("type", "")
 
-        if kind == "session.created":
+        if not kind and ("code" in event or "message" in event):
+            # 服务端有时不带 type 直接发错误信封（如欠费 Arrearage），随会关闭连接
+            code = event.get("code", "")
+            message = event.get("message", "")
+            request_id = event.get("request_id", "")
+            detail = f"code={code}, message={message}"
+            if request_id:
+                detail += f", request_id={request_id}"
+            self._error = detail
+            self._log(f"[error] {detail}")
+            self._failed.set()
+        elif kind == "session.created":
             self._log("[session] 已连接")
             self._created.set()
         elif kind == "session.updated":
