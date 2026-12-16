@@ -655,6 +655,18 @@ class RealtimeClient:
                         },
                     }
                 )
+            is_finish = False
+            for _, output in outputs:
+                try:
+                    data = json.loads(output)
+                except Exception:
+                    data = {}
+                if isinstance(data, dict) and data.get("action") == "finish":
+                    is_finish = True
+            if is_finish:
+                # finish 表示本轮任务结束：回传工具结果后不再自动触发下一轮，
+                # 否则模型会在每次 finish 后又被 response.create 拉起来继续行动，形成循环。
+                return
             skip_refresh = True
             for _, output in outputs:
                 try:

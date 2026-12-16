@@ -420,6 +420,36 @@ class AutoContinueFlowTests(unittest.TestCase):
         self.assertIn("调用下一个工具", msg["item"]["content"][0]["text"])
 
 
+class FinishStopsLoopTests(unittest.TestCase):
+    def test_finish_does_not_trigger_next_response(self):
+        cfg = Config(api_key="k")
+        events = [
+            {"type": "session.updated"},
+            {"type": "response.created", "response": {"id": "resp_f"}},
+            {
+                "type": "response.function_call_arguments.done",
+                "response_id": "resp_f",
+                "call_id": "call_f",
+                "name": "finish",
+                "arguments": '{"summary": "done"}',
+            },
+            {"type": "response.done", "response": {"id": "resp_f"}},
+        ]
+
+        async def scenario():
+            transport, client = make_client(
+                cfg, events, lambda n, a: {"ok": True, "action": "finish", "summary": "done"}
+            )
+            await client.start()
+            await asyncio.sleep(0.3)
+            await client.close()
+            return transport
+
+        transport = run(scenario())
+        self.assertIn("conversation.item.create", transport.types())
+        self.assertNotIn("response.create", transport.types())
+
+
 class TextCallbackTests(unittest.TestCase):
     def test_assistant_text_is_reported_on_response_done(self):
         cfg = Config(api_key="k")
