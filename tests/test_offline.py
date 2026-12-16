@@ -415,13 +415,9 @@ class AutoContinueFlowTests(unittest.TestCase):
         transport = run(scenario())
         types = transport.types()
         self.assertIn("input_audio_buffer.commit", types)
-        self.assertIn("response.create", types)
-        msg = next(
-            e for e in transport.sent
-            if e["type"] == "conversation.item.create"
-            and e["item"].get("type") == "message"
-        )
-        self.assertIn("调用下一个工具", msg["item"]["content"][0]["text"])
+        creates = [e for e in transport.sent if e.get("type") == "response.create"]
+        self.assertTrue(creates)
+        self.assertEqual(creates[0].get("response", {}).get("tool_choice"), "required")
 
 
 class CommitAckOrderTests(unittest.TestCase):
@@ -492,6 +488,51 @@ class InterruptCancelTests(unittest.TestCase):
         pending, idle = run(scenario())
         self.assertTrue(pending)
         self.assertFalse(idle)
+
+
+class AutoContinueClassificationTests(unittest.TestCase):
+    def test_completion_and_question_do_not_trigger_continue(self):
+        cfg = Config(api_key="k", auto_continue=True)
+
+        async def scenario():
+            transport, client = make_client(cfg, [], lambda n, a: {})
+            client._task_active = True
+            client._last_assistant_text = "小猫点好了，接下来需要我做什么？"
+            client._maybe_autocontinue()
+            await asyncio.sleep(0.2)
+            active = client._task_active
+            tasks = client._autocontinue_task
+            await client.close()
+            return transport, active, tasks
+
+        transport, active, tasks = run(scenario())
+        self.assertNotIn("response.create", transport.types())
+        self.assertFalse(active)
+        self.assertIsNone(tasks)
+
+    def test_promise_without_tool_still_triggers_required_tool(self):
+        cfg = Config(api_key="k", auto_continue=True)
+
+        async def scenario():
+            transport, client = make_client(cfg, [], lambda n, a: {})
+            client._task_active = True
+            client._last_assistant_text = "Chrome 打开了，我点一下地址栏输入百度网址。"
+            await client.append_audio(b"\x00" * 8000)
+
+            def request_frame():
+                asyncio.create_task(client.append_image(b"\xff\xd8\xff"))
+
+            client.set_frame_requester(request_frame)
+            await client.start()
+            client._maybe_autocontinue()
+            await asyncio.sleep(0.5)
+            await client.close()
+            return transport
+
+        transport = run(scenario())
+        creates = [e for e in transport.sent if e.get("type") == "response.create"]
+        self.assertTrue(creates)
+        self.assertEqual(creates[0].get("response", {}).get("tool_choice"), "required")
 
 
 class FinishStopsLoopTests(unittest.TestCase):

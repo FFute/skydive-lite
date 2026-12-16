@@ -138,6 +138,7 @@ class RealtimeClient:
         self._handled: set[str] = set()
         self._closing_after_finish = False
         self._text = ""
+        self._last_assistant_text = ""
 
     # ---------------- 生命周期 ----------------
     async def start(self) -> None:
@@ -534,6 +535,7 @@ class RealtimeClient:
                 self._cancel_when_created = False
                 asyncio.create_task(self.cancel_response())
         elif kind == "response.done":
+            self._last_assistant_text = self._text
             if self._text:
                 print(flush=True)
                 if self._on_text:
@@ -602,6 +604,21 @@ class RealtimeClient:
             self._task_active = False
             self._log("[模式] 停止自动连续操作")
 
+    @staticmethod
+    def _looks_like_unfinished_action(text: str) -> bool:
+        """判断一句纯文字回复是否表示“本来还要动手但漏了工具调用”。
+        已完成/询问用户的句子不再催促，避免反复操作或自言自语。"""
+        t = (text or "").strip()
+        if not t:
+            return True
+        if re.search(r"[？?]|请问|需要我|要不要|是否|可以吗|你希望|告诉我|有什么.*(帮|需要)", t):
+            return False
+        if re.search(r"我这就|这就去|马上|现在就|我来|正在|准备|接下来|下一步|然后|先去?|再点|再输入|会去|让我|需要先", t):
+            return True
+        if re.search(r"我.*(点一下|点击|输入|打开|移动|拖动|滚动|按|切|选)", t):
+            return True
+        return False
+
     def _maybe_autocontinue(self) -> None:
         if not self._cfg.auto_continue or not (self._autonomous or self._task_active):
             return
@@ -611,10 +628,13 @@ class RealtimeClient:
             return
         if self._autocontinue_task is not None and not self._autocontinue_task.done():
             return
-        if self._autocontinue_streak >= 5:
+        if not self._autonomous and not self._looks_like_unfinished_action(self._last_assistant_text):
+            self._task_active = False
+            return
+        if self._autocontinue_streak >= 3:
             self._autonomous = False
             self._task_active = False
-            self._log("[模式] 连续 5 次未执行动作，已停止自动继续")
+            self._log("[模式] 连续 3 次未执行动作，已停止自动继续")
             return
         self._autocontinue_task = asyncio.create_task(self._auto_continue())
 
@@ -628,7 +648,7 @@ class RealtimeClient:
                 return
             if self._vad_speaking:
                 return
-            if self._autocontinue_streak >= 5:
+            if self._autocontinue_streak >= 3:
                 return
             self._autocontinue_streak += 1
             # 先等新画面并提交，让模型看到最新棋盘/界面
@@ -641,20 +661,11 @@ class RealtimeClient:
                 if self._response_idle.is_set() and not self._vad_speaking:
                     if await self._wait_audio_bytes(8000, 1.0):
                         await self._commit_buffer_and_wait()
+                    # 用 tool_choice=required 强制这一轮必须产出工具调用，而不是又只回文字；
+                    # 不额外插入用户消息，避免多占一轮 turn。
                     await self.send_event(
-                        {
-                            "type": "conversation.item.create",
-                            "item": {
-                                "type": "message",
-                                "role": "user",
-                                "content": [{
-                                    "type": "input_text",
-                                    "text": "继续操作。请立即调用下一个工具（click/hotkey/wait 等），不要只回复文字；直到我明确叫停或你调用 finish。",
-                                }],
-                            },
-                        }
+                        {"type": "response.create", "response": {"tool_choice": "required"}}
                     )
-                    await self.send_event({"type": "response.create"})
         except asyncio.CancelledError:
             raise
         except Exception as exc:
