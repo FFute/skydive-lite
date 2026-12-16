@@ -302,16 +302,14 @@ class ProtocolTests(unittest.TestCase):
             await push({"type": "response.created", "response": {"id": "resp_1"}})
             await client.append_audio(b"\x00" * 320)
             ok2 = await client.append_image(b"\xff\xd8\xff")
-            # 3) response.done 后要等下一段新音频再发
+            # 3) response.done 后响应结束；缓冲区里已有音频，可直接发图
             await push({"type": "response.done", "response": {"id": "resp_1"}})
             ok3 = await client.append_image(b"\xff\xd8\xff")
-            await client.append_audio(b"\x00" * 320)
-            ok4 = await client.append_image(b"\xff\xd8\xff")
             await client.close()
-            return transport, ok0, ok1, ok2, ok3, ok4
+            return transport, ok0, ok1, ok2, ok3
 
-        transport, ok0, ok1, ok2, ok3, ok4 = run(scenario())
-        self.assertEqual((ok0, ok1, ok2, ok3, ok4), (False, True, False, False, True))
+        transport, ok0, ok1, ok2, ok3 = run(scenario())
+        self.assertEqual((ok0, ok1, ok2, ok3), (False, True, False, True))
         images = [e for e in transport.sent if e["type"] == "input_image_buffer.append"]
         self.assertEqual(len(images), 2)
 

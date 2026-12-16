@@ -70,6 +70,7 @@ class Config:
     # ---- 麦克风 ----
     audio_sample_rate: int = 16_000
     audio_chunk_ms: int = 100
+    vad_silence_ms: int = 500  # 本地 VAD 判定一句话结束所需静音时长
 
     # ---- 执行 ----
     dry_run: bool = False  # 只打印动作，不真的注入鼠标键盘
@@ -96,6 +97,7 @@ class Config:
             confirm_all=_env_bool("SKYDIVE_CONFIRM_ALL"),
             log_events=_env_bool("SKYDIVE_LOG_EVENTS"),
             fake=_env_bool("SKYDIVE_FAKE"),
+            vad_silence_ms=int(os.getenv("SKYDIVE_VAD_SILENCE_MS", cls.vad_silence_ms)),
             turn_detection=(
                 None
                 if os.getenv("SKYDIVE_TURN_DETECTION", "").strip().lower() in ("", "manual", "none")

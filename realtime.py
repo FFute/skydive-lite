@@ -179,11 +179,10 @@ class RealtimeClient:
         await self._t.close()
 
     # ---------------- 发送 ----------------
+    # 只有 commit/clear 会真正清空服务端输入缓冲区；
+    # conversation.item.create / response.create 不会清空，音频可以继续累积。
     _INPUT_RESET_EVENTS = frozenset(
         {
-            "conversation.item.create",
-            "response.create",
-            "response.cancel",
             "input_audio_buffer.commit",
             "input_audio_buffer.clear",
         }
@@ -275,7 +274,7 @@ class RealtimeClient:
             self._vad_silence_ms += chunk_ms
         else:
             self._vad_silence_ms = 0
-        if self._vad_silence_ms >= 800:
+        if self._vad_silence_ms >= max(200, self._cfg.vad_silence_ms):
             self._vad_speaking = False
             self._log("[语音] 结束")
             if self._vad_speech_ms >= 200:
@@ -472,8 +471,6 @@ class RealtimeClient:
                     self._active_responses.discard("<active>")
             else:
                 self._active_responses.clear()
-            # 响应结束后保守起见再等一段新音频，再放行图像
-            self._input_audio_ready.clear()
             self._refresh_response_idle()
             self._schedule_flush()
         elif kind == "conversation.item.input_audio_transcription.completed":
@@ -576,7 +573,7 @@ class RealtimeClient:
                     break
             if not skip_refresh:
                 # 3) 抓一帧操作后的最新画面并等它发出去（稍等一下，避免界面还没刷新/录屏卡顿）
-                await asyncio.sleep(0.12)
+                await asyncio.sleep(0.1)
                 base = self._image_count
                 if self._request_frame is not None:
                     self._request_frame()
