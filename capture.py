@@ -71,10 +71,14 @@ class ScreenSource:
                 cy = (pt.y - int(mon.get("top", 0))) * img.height / max(sh, 1)
                 if 0 <= cx < img.width and 0 <= cy < img.height:
                     draw = ImageDraw.Draw(img)
-                    r = 12
-                    draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(255, 40, 40), width=3)
-                    draw.line((cx - r - 6, cy, cx + r + 6, cy), fill=(255, 40, 40), width=2)
-                    draw.line((cx, cy - r - 6, cx, cy + r + 6), fill=(255, 40, 40), width=2)
+                    # 小号准星：不穿过中心、不遮挡目标，方便看清光标压在哪个图标/文字上
+                    r = 6
+                    draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(255, 40, 40), width=2)
+                    draw.line((cx - r - 6, cy, cx - r, cy), fill=(255, 40, 40), width=2)
+                    draw.line((cx + r, cy, cx + r + 6, cy), fill=(255, 40, 40), width=2)
+                    draw.line((cx, cy - r - 6, cx, cy - r), fill=(255, 40, 40), width=2)
+                    draw.line((cx, cy + r, cx, cy + r + 6), fill=(255, 40, 40), width=2)
+                    draw.rectangle((cx - 1, cy - 1, cx + 1, cy + 1), fill=(255, 40, 40))
         except Exception:
             pass
 
