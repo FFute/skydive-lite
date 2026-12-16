@@ -119,12 +119,19 @@ async def amain(cfg: Config, say: str, play_audio: bool) -> None:
     if player:
         player.start()
 
+    def handle_tool(name, args):
+        result = executor.execute(name, args)
+        if overlay:
+            overlay.show_tool(name, args, result)
+        return result
+
     transport = WebsocketsTransport(cfg.ws_url, cfg.api_key, cfg.model)
     client = RealtimeClient(
         cfg,
         transport,
-        on_tool_call=lambda name, args: executor.execute(name, args),
+        on_tool_call=handle_tool,
         on_audio=player.write if player else None,
+        on_text=(overlay.show_message if overlay else None),
     )
 
     gate = asyncio.Event()  # 发过音频之后才允许发图像

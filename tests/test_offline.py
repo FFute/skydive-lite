@@ -420,6 +420,30 @@ class AutoContinueFlowTests(unittest.TestCase):
         self.assertIn("调用下一个工具", msg["item"]["content"][0]["text"])
 
 
+class TextCallbackTests(unittest.TestCase):
+    def test_assistant_text_is_reported_on_response_done(self):
+        cfg = Config(api_key="k")
+        got = []
+
+        async def scenario():
+            events = [
+                {"type": "response.text.delta", "delta": "已经"},
+                {"type": "response.text.delta", "delta": "打开浏览器"},
+                {"type": "response.done", "response": {"id": "r1"}},
+            ]
+            transport = FakeTransport(events)
+            client = RealtimeClient(
+                cfg, transport, on_tool_call=lambda n, a: {},
+                on_text=got.append, logger=lambda *a: None,
+            )
+            await client.start()
+            await asyncio.sleep(0.1)
+            await client.close()
+
+        run(scenario())
+        self.assertEqual(got, ["已经打开浏览器"])
+
+
 class AutoContinueTaskActiveTests(unittest.TestCase):
     def test_task_active_triggers_continue_without_keyword(self):
         cfg = Config(api_key="k", auto_continue=True)

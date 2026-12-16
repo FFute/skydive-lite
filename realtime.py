@@ -87,12 +87,14 @@ class RealtimeClient:
         transport: Any,
         on_tool_call: Callable[[str, dict[str, Any]], Any],
         on_audio: Callable[[bytes], None] | None = None,
+        on_text: Callable[[str], None] | None = None,
         logger: Callable[..., None] = print,
     ) -> None:
         self._cfg = cfg
         self._t = transport
         self._on_tool_call = on_tool_call
         self._on_audio = on_audio
+        self._on_text = on_text
         self._ready = asyncio.Event()
         self._created = asyncio.Event()
         self._closed = asyncio.Event()
@@ -469,6 +471,11 @@ class RealtimeClient:
             self._pending_response = False
             self._refresh_response_idle()
         elif kind == "response.done":
+            if self._text:
+                print(flush=True)
+                if self._on_text:
+                    self._on_text(self._text)
+                self._text = ""
             response = event.get("response") or {}
             rid = str(response.get("id") or event.get("response_id") or "")
             if rid:
@@ -513,10 +520,6 @@ class RealtimeClient:
             if item.get("type") == "function_call":
                 key = item.get("call_id") or item.get("id") or ""
                 await self._handle_call(key, item.get("name", ""), item.get("arguments", ""))
-        elif kind == "response.done":
-            if self._text:
-                print()
-                self._text = ""
 
     def _update_autonomous(self, text: str) -> None:
         """用户说“自己玩/继续/不要停”时进入自动连续模式，说“停/暂停”时退出。"""
