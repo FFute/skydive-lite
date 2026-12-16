@@ -420,6 +420,33 @@ class AutoContinueFlowTests(unittest.TestCase):
         self.assertIn("调用下一个工具", msg["item"]["content"][0]["text"])
 
 
+class AutoContinueTaskActiveTests(unittest.TestCase):
+    def test_task_active_triggers_continue_without_keyword(self):
+        cfg = Config(api_key="k", auto_continue=True)
+
+        async def scenario():
+            events = [
+                {"type": "session.updated"},
+                {"type": "response.created", "response": {"id": "resp_t"}},
+                {"type": "response.done", "response": {"id": "resp_t"}},
+            ]
+            transport, client = make_client(cfg, events, lambda n, a: {})
+            client._task_active = True  # 之前已经调用过工具
+            await client.append_audio(b"\x00" * 8000)
+
+            def request_frame():
+                asyncio.create_task(client.append_image(b"\xff\xd8\xff"))
+
+            client.set_frame_requester(request_frame)
+            await client.start()
+            await asyncio.sleep(0.5)
+            await client.close()
+            return transport
+
+        transport = run(scenario())
+        self.assertIn("response.create", transport.types())
+
+
 class AutoContinueDisabledByDefaultTests(unittest.TestCase):
     def test_auto_continue_is_off_by_default(self):
         cfg = Config(api_key="k")

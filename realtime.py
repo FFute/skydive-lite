@@ -123,6 +123,7 @@ class RealtimeClient:
         self._vad_loud_chunks = 0
         self._noise_floor = 120.0
         self._autonomous = False
+        self._task_active = False
         self._autocontinue_task: asyncio.Task[None] | None = None
         self._autocontinue_streak = 0
         self._calls: dict[str, dict[str, str]] = {}
@@ -530,10 +531,11 @@ class RealtimeClient:
             r"(怎么|为什么|咋|吗|？|\?)", t
         ):
             self._autonomous = False
+            self._task_active = False
             self._log("[模式] 停止自动连续操作")
 
     def _maybe_autocontinue(self) -> None:
-        if not self._cfg.auto_continue or not self._autonomous:
+        if not self._cfg.auto_continue or not (self._autonomous or self._task_active):
             return
         if self._pending_outputs or self._active_responses or self._pending_response:
             return
@@ -543,6 +545,7 @@ class RealtimeClient:
             return
         if self._autocontinue_streak >= 5:
             self._autonomous = False
+            self._task_active = False
             self._log("[模式] 连续 5 次未执行动作，已停止自动继续")
             return
         self._autocontinue_task = asyncio.create_task(self._auto_continue())
@@ -551,7 +554,7 @@ class RealtimeClient:
         """自动连续模式下，模型只回了文字没调工具时，补一帧新画面并催它继续动手。"""
         try:
             await asyncio.sleep(0.15)
-            if not self._cfg.auto_continue or not self._autonomous:
+            if not self._cfg.auto_continue or not (self._autonomous or self._task_active):
                 return
             if self._pending_outputs or self._active_responses or self._pending_response:
                 return
@@ -610,6 +613,9 @@ class RealtimeClient:
 
         if name == "finish" or (isinstance(result, dict) and result.get("action") == "finish"):
             self._autonomous = False
+            self._task_active = False
+        else:
+            self._task_active = True
         self._pending_outputs.append(
             (call_id, json.dumps(result, ensure_ascii=False))
         )

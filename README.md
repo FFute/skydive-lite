@@ -118,7 +118,7 @@ python main.py --log-events --dry-run
 - 叠加层通过 `WS_EX_TRANSPARENT` 实现鼠标穿透，避免挡住点击；
 - 自动连续模式是可选的客户端兜底，默认关闭（`SKYDIVE_AUTO_CONTINUE=0`）；默认情况下
   持续操作完全依赖系统提示词让模型每轮继续调用工具。设为 `1` 时，用户说“自己玩/继续/不要停”
-  后若模型某轮只回文字未调工具，客户端会补发最新画面、发送“继续”并再次 `response.create`；
+  后，或本次任务中已经调用过工具，若模型某轮只回文字未调工具，客户端会补发最新画面、发送“继续”并再次 `response.create`；
 - 输入音频 16k PCM，输出音频 24k PCM；
 - 工具调用：服务端下发 function call → 执行 → `conversation.item.create(function_call_output)` → `response.create`。
 
