@@ -600,22 +600,24 @@ class RealtimeClient:
             if self._request_frame is not None:
                 self._request_frame()
             await self._wait_new_image(base, 1.5)
-            if await self._wait_audio_bytes(8000, 1.0):
-                await self._commit_buffer_and_wait()
-            await self.send_event(
-                {
-                    "type": "conversation.item.create",
-                    "item": {
-                        "type": "message",
-                        "role": "user",
-                        "content": [{
-                            "type": "input_text",
-                            "text": "继续操作。请立即调用下一个工具（click/hotkey/wait 等），不要只回复文字；直到我明确叫停或你调用 finish。",
-                        }],
-                    },
-                }
-            )
-            await self.send_event({"type": "response.create"})
+            async with self._turn_lock:
+                if self._response_idle.is_set() and not self._vad_speaking:
+                    if await self._wait_audio_bytes(8000, 1.0):
+                        await self._commit_buffer_and_wait()
+                    await self.send_event(
+                        {
+                            "type": "conversation.item.create",
+                            "item": {
+                                "type": "message",
+                                "role": "user",
+                                "content": [{
+                                    "type": "input_text",
+                                    "text": "继续操作。请立即调用下一个工具（click/hotkey/wait 等），不要只回复文字；直到我明确叫停或你调用 finish。",
+                                }],
+                            },
+                        }
+                    )
+                    await self.send_event({"type": "response.create"})
         except asyncio.CancelledError:
             raise
         except Exception as exc:

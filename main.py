@@ -31,6 +31,7 @@ def parse_args(argv: list[str]) -> tuple[Config, str, bool]:
     p.add_argument("--model", default=None)
     p.add_argument("--play-audio", action="store_true", help="播放模型语音（建议戴耳机）")
     p.add_argument("--speak", action="store_true", help="让模型用语音播报想法和动作（同时输出文字）")
+    p.add_argument("--auto-continue", action="store_true", help="模型只回文字没调工具时，自动补一帧画面催它继续（也可设 SKYDIVE_AUTO_CONTINUE=1）")
     p.add_argument("--log-events", action="store_true", help="打印原始服务端事件，排查协议用")
     p.add_argument("--no-diff", action="store_true", help="关闭帧差，屏幕没变也照发")
     a = p.parse_args(argv)
@@ -60,6 +61,8 @@ def parse_args(argv: list[str]) -> tuple[Config, str, bool]:
         cfg.frame_diff_threshold = 0
     if a.speak:
         cfg.speak = True
+    if a.auto_continue:
+        cfg.auto_continue = True
     if cfg.speak:
         cfg.output_modalities = ("text", "audio")
     return cfg, a.say, a.play_audio
