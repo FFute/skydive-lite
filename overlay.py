@@ -14,6 +14,7 @@ class Overlay:
     def __init__(self, duration: float = 2.5, logger=print) -> None:
         self._q: "queue.Queue[tuple[float, float, str]]" = queue.Queue()
         self._board_q: "queue.Queue[str]" = queue.Queue()
+        self._geom_q: "queue.Queue[tuple[int, int, int, int]]" = queue.Queue()
         self._duration = duration
         self._log = logger
         self._thread: threading.Thread | None = None
@@ -47,6 +48,10 @@ class Overlay:
         t = (text or "").strip()
         if t:
             self._board_q.put(f"助手：{t}")
+
+    def set_screen_geometry(self, width: int, height: int, left: int = 0, top: int = 0) -> None:
+        """按真实显示器的物理分辨率和偏移调整全屏叠加层位置（DPI/多屏时不再偏移）。"""
+        self._geom_q.put((int(width), int(height), int(left), int(top)))
 
     def _run(self) -> None:
         try:
@@ -131,6 +136,16 @@ class Overlay:
 
         def poll() -> None:
             now = time.monotonic()
+            geom = None
+            while True:
+                try:
+                    geom = self._geom_q.get_nowait()
+                except queue.Empty:
+                    break
+            if geom is not None:
+                gw, gh, gl, gt = geom
+                root.geometry(f"{gw}x{gh}+{gl}+{gt}")
+                root.update_idletasks()
             while True:
                 try:
                     x, y, text = self._q.get_nowait()

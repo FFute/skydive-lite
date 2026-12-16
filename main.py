@@ -60,14 +60,20 @@ def parse_args(argv: list[str]) -> tuple[Config, str, bool]:
     return cfg, a.say, a.play_audio
 
 
-def get_screen_size(cfg: Config) -> tuple[int, int]:
+def get_screen_size(cfg: Config) -> tuple[int, int, int, int]:
+    """返回所选显示器的物理分辨率与虚拟桌面偏移 (width, height, left, top)。"""
     if cfg.fake:
-        return 1920, 1080
+        return 1920, 1080, 0, 0
     import mss
 
     with mss.MSS() as sct:
         mon = sct.monitors[cfg.monitor]
-        return int(mon["width"]), int(mon["height"])
+        return (
+            int(mon["width"]),
+            int(mon["height"]),
+            int(mon.get("left", 0)),
+            int(mon.get("top", 0)),
+        )
 
 
 class AbortWatcher:
@@ -108,13 +114,16 @@ async def amain(cfg: Config, say: str, play_audio: bool) -> None:
         )
         return
 
-    screen_size = get_screen_size(cfg)
-    print(f"屏幕分辨率 {screen_size[0]}x{screen_size[1]}，坐标空间 {cfg.coord_space}")
+    screen_w, screen_h, screen_left, screen_top = get_screen_size(cfg)
+    print(
+        f"屏幕 {screen_w}x{screen_h} 偏移({screen_left},{screen_top})，坐标空间 {cfg.coord_space}"
+    )
     overlay = None if cfg.fake else Overlay()
     if overlay:
         overlay.start()
+        overlay.set_screen_geometry(screen_w, screen_h, screen_left, screen_top)
 
-    executor = ActionExecutor(cfg, screen_size, overlay=overlay)
+    executor = ActionExecutor(cfg, (screen_w, screen_h), overlay=overlay)
     player = AudioPlayer() if play_audio else None
     if player:
         player.start()
@@ -147,7 +156,7 @@ async def amain(cfg: Config, say: str, play_audio: bool) -> None:
 
     audio_pump = AudioPump(audio_source, client.append_audio, on_first_chunk=gate.set)
 
-    last_geom = [screen_size[0], screen_size[1], 0, 0]
+    last_geom = [screen_w, screen_h, screen_left, screen_top]
 
     async def send_frame(frame) -> bool:
         executor.set_frame_size(frame.width, frame.height)
@@ -161,6 +170,8 @@ async def amain(cfg: Config, say: str, play_audio: bool) -> None:
         if geom != tuple(last_geom):
             print(f"[屏幕] 分辨率/显示器变化: {geom[0]}x{geom[1]} 偏移({geom[2]},{geom[3]})")
             last_geom[:] = list(geom)
+            if overlay:
+                overlay.set_screen_geometry(*geom)
         return await client.append_image(frame.jpeg)
 
     screen_pump = ScreenPump(

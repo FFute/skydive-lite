@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import time
+import ctypes
 from typing import Any, Callable
 
 from config import Config
@@ -32,6 +33,57 @@ DENY_HOTKEYS = {
     frozenset({"ctrl", "shift", "escape"}),
     frozenset({"win", "l"}),
 }
+
+
+# ---- Windows 原生鼠标控制（直接 SetCursorPos + mouse_event，避免 DPI/多屏下 pyautogui 的绝对坐标换算误差）----
+_MOUSEEVENTF_LEFTDOWN = 0x0002
+_MOUSEEVENTF_LEFTUP = 0x0004
+_MOUSEEVENTF_RIGHTDOWN = 0x0008
+_MOUSEEVENTF_RIGHTUP = 0x0010
+_MOUSEEVENTF_MIDDLEDOWN = 0x0020
+_MOUSEEVENTF_MIDDLEUP = 0x0040
+_MOUSEEVENTF_WHEEL = 0x0800
+
+
+def _user32():
+    return ctypes.windll.user32
+
+
+def _set_cursor(x: int, y: int) -> tuple[int, int]:
+    user32 = _user32()
+    user32.SetCursorPos(int(x), int(y))
+
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    pt = POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    return int(pt.x), int(pt.y)
+
+
+def _mouse_button_flags(button: str) -> tuple[int, int]:
+    if button == "right":
+        return _MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP
+    if button == "middle":
+        return _MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP
+    return _MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP
+
+
+def _mouse_press(flags: int) -> None:
+    _user32().mouse_event(flags, 0, 0, 0, 0)
+
+
+def _click_at(x: int, y: int, button: str = "left", double: bool = False) -> None:
+    actual = _set_cursor(x, y)
+    time.sleep(0.02)
+    down, up = _mouse_button_flags(button)
+    count = 2 if double else 1
+    for _ in range(count):
+        _mouse_press(down)
+        time.sleep(0.01)
+        _mouse_press(up)
+        time.sleep(0.03 if double else 0.0)
+    return actual
 
 
 class ActionExecutor:
@@ -120,24 +172,16 @@ class ActionExecutor:
         if self._cfg.dry_run:
             return {"dry_run": True, "action": "click", "x": x, "y": y,
                     "button": button, "double": double}
-        pg = self._pyautogui()
         self._log(f"[点击] 屏幕坐标 ({x}, {y}) 屏幕尺寸 {self._screen}")
-        pg.moveTo(x, y)
-        pos = pg.position()
+        pos = _click_at(x, y, button=button, double=double)
         if abs(pos[0] - x) > 2 or abs(pos[1] - y) > 2:
             self._log(f"[警告] 鼠标实际位置 {pos} 与目标 ({x}, {y}) 不一致（可能是 DPI 缩放或多屏坐标偏移）")
-        if double:
-            pg.doubleClick(x, y, button=button)
-        elif button == "right":
-            pg.rightClick(x, y)
-        else:
-            pg.click(x, y, button=button)
         return {"action": "click", "x": x, "y": y}
 
     def _do_move(self, args: dict[str, Any]) -> dict[str, Any]:
         x, y = self._xy(args)
         if not self._cfg.dry_run:
-            self._pyautogui().moveTo(x, y)
+            _set_cursor(x, y)
         return {"action": "move", "x": x, "y": y, "dry_run": self._cfg.dry_run}
 
     def _do_drag(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -145,9 +189,19 @@ class ActionExecutor:
         x2, y2 = self._xy({"x": args.get("x2"), "y": args.get("y2")})
         if self._cfg.dry_run:
             return {"dry_run": True, "action": "drag", "from": [x1, y1], "to": [x2, y2]}
-        pg = self._pyautogui()
-        pg.moveTo(x1, y1)
-        pg.dragTo(x2, y2, duration=0.4, button="left")
+        _set_cursor(x1, y1)
+        down, up = _mouse_button_flags("left")
+        _mouse_press(down)
+        try:
+            steps = 12
+            for i in range(1, steps + 1):
+                _set_cursor(
+                    round(x1 + (x2 - x1) * i / steps),
+                    round(y1 + (y2 - y1) * i / steps),
+                )
+                time.sleep(0.02)
+        finally:
+            _mouse_press(up)
         return {"action": "drag", "from": [x1, y1], "to": [x2, y2]}
 
     def _do_scroll(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -155,9 +209,8 @@ class ActionExecutor:
         dy = int(float(args.get("dy", 0)))
         if self._cfg.dry_run:
             return {"dry_run": True, "action": "scroll", "x": x, "y": y, "dy": dy}
-        pg = self._pyautogui()
-        pg.moveTo(x, y)
-        pg.scroll(dy)
+        _set_cursor(x, y)
+        _user32().mouse_event(_MOUSEEVENTF_WHEEL, 0, 0, int(dy * 120), 0)
         return {"action": "scroll", "x": x, "y": y, "dy": dy}
 
     def _do_type_text(self, args: dict[str, Any]) -> dict[str, Any]:
