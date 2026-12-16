@@ -13,7 +13,6 @@ class Overlay:
 
     def __init__(self, duration: float = 2.5, logger=print) -> None:
         self._q: "queue.Queue[tuple[float, float, str]]" = queue.Queue()
-        self._board_q: "queue.Queue[str]" = queue.Queue()
         self._geom_q: "queue.Queue[tuple[int, int, int, int]]" = queue.Queue()
         self._duration = duration
         self._log = logger
@@ -27,27 +26,6 @@ class Overlay:
 
     def annotate(self, x: float, y: float, text: str = "") -> None:
         self._q.put((x, y, text))
-
-    def show_tool(self, name: str, args: dict, result: dict) -> None:
-        """在题字板显示工具调用和输出（截断过长的内容）。"""
-        try:
-            import json
-
-            arg_text = json.dumps(args, ensure_ascii=False)
-            res_text = json.dumps(result, ensure_ascii=False)
-        except Exception:
-            arg_text, res_text = str(args), str(result)
-        if len(arg_text) > 120:
-            arg_text = arg_text[:120] + "…"
-        if len(res_text) > 200:
-            res_text = res_text[:200] + "…"
-        self._board_q.put(f"工具 {name}({arg_text}) → {res_text}")
-
-    def show_message(self, text: str) -> None:
-        """在题字板显示助手对用户说的话。"""
-        t = (text or "").strip()
-        if t:
-            self._board_q.put(f"助手：{t}")
 
     def set_screen_geometry(self, width: int, height: int, left: int = 0, top: int = 0) -> None:
         """按真实显示器的物理分辨率和偏移调整全屏叠加层位置（DPI/多屏时不再偏移）。"""
@@ -95,31 +73,6 @@ class Overlay:
 
         items: list[tuple[float, int, int, int]] = []  # (过期时间, 圆, 文字, 文字底)
 
-        # ---- 题字板（常驻在左上角，显示工具输出和助手消息）----
-        board_lines: list[str] = []
-        board_x, board_y, board_w, board_h = 18, 18, 460, 220
-        board_bg = canvas.create_rectangle(
-            board_x, board_y, board_x + board_w, board_y + board_h,
-            fill="#111827", outline="#38BDF8", width=2, state="hidden",
-        )
-        board_title = canvas.create_text(
-            board_x + 14, board_y + 12, text="提示板", anchor="nw",
-            fill="#38BDF8", font=("Microsoft YaHei UI", 12, "bold"), state="hidden",
-        )
-        board_body = canvas.create_text(
-            board_x + 14, board_y + 40, text="", anchor="nw", width=board_w - 28,
-            justify="left", fill="white", font=("Microsoft YaHei UI", 10), state="hidden",
-        )
-
-        def update_board() -> None:
-            if not board_lines:
-                for iid in (board_bg, board_title, board_body):
-                    canvas.itemconfigure(iid, state="hidden")
-                return
-            for iid in (board_bg, board_title, board_body):
-                canvas.itemconfigure(iid, state="normal")
-            canvas.itemconfigure(board_body, text="\n".join(board_lines))
-
         def draw(x: float, y: float, text: str) -> None:
             r = 26
             circle = canvas.create_oval(x - r, y - r, x + r, y + r, outline="#FF3B30", width=4)
@@ -152,17 +105,6 @@ class Overlay:
                 except queue.Empty:
                     break
                 draw(x, y, text)
-            board_changed = False
-            while True:
-                try:
-                    line = self._board_q.get_nowait()
-                except queue.Empty:
-                    break
-                board_lines.append(line)
-                del board_lines[:-5]
-                board_changed = True
-            if board_changed:
-                update_board()
             for entry in [e for e in items if e[0] <= now]:
                 for item_id in entry[1:]:
                     canvas.delete(item_id)
