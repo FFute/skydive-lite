@@ -1,0 +1,18 @@
+README.md
+  h_a1f200e15ba05d 40
+config.py
+  h_a1f200e15ba05d 6-32,85
+tests/test_offline.py
+  h_a1f200e15ba05d 373-400
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.7",
+  "base_commit_sha": "3488f69417b39a189a63e702f21a651fa0d0d087",
+  "prompts": {},
+  "humans": {
+    "h_a1f200e15ba05d": {
+      "author": "FFute <8198810+FFute@users.noreply.github.com>"
+    }
+  }
+}
