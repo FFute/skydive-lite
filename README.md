@@ -160,3 +160,8 @@ python -m unittest tests.test_offline -v
 2. 补上鼠标抢占和动作前拦截；
 3. 把屏幕窗口限定在某个应用（只抓目标窗口，减少 token 和误操作）；
 4. 用 OSWorld 做回归评测。
+
+
+## 运行日志
+
+每次运行都会自动把终端输出和服务端收发事件写入 `logs/session-YYYYMMDD-HHMMSS.log`（启动时会打印路径），便于排查问题；可用 `--log-file 路径` 或 `SKYDIVE_LOG_FILE` 指定文件。日志目录已加入 `.gitignore`。

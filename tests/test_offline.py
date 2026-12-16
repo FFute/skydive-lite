@@ -329,6 +329,7 @@ class ProtocolTests(unittest.TestCase):
                 await client.append_audio(loud)
             for _ in range(9):  # 900ms 静音 -> 触发结束
                 await client.append_audio(quiet)
+            await asyncio.sleep(0.05)
             await client.close()
             return transport
 

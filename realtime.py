@@ -16,6 +16,7 @@ import array
 import asyncio
 import base64
 import json
+import time
 import math
 import re
 import sys
@@ -89,6 +90,7 @@ class RealtimeClient:
         on_audio: Callable[[bytes], None] | None = None,
         on_text: Callable[[str], None] | None = None,
         logger: Callable[..., None] = print,
+        event_log: Callable[[str], None] | None = None,
     ) -> None:
         self._cfg = cfg
         self._t = transport
@@ -101,6 +103,7 @@ class RealtimeClient:
         self._failed = asyncio.Event()
         self._error: str | None = None
         self._log = logger if logger is not None else (lambda *a, **k: print(*a, flush=True))
+        self._event_log = event_log
         self._send_lock = asyncio.Lock()
         # 服务端要求：当前输入缓冲里必须先有音频，才能追加图像。
         # 新建对话项 / 触发响应 / 提交清空输入缓冲之后，缓冲会重新开始，需要再发一段音频。
@@ -116,6 +119,8 @@ class RealtimeClient:
         self._cancel_when_created = False
         self._pending_user_turn = False
         self._pending_user_task: asyncio.Task[None] | None = None
+        self._last_vad_end_at = 0.0
+        self._last_commit_at = 0.0
         self._response_idle = asyncio.Event()
         self._response_idle.set()
         self._pending_outputs: list[tuple[str, str]] = []
@@ -207,6 +212,11 @@ class RealtimeClient:
         event.setdefault("event_id", _event_id())
         payload = json.dumps(event, ensure_ascii=False)
         kind = event.get("type", "")
+        if self._event_log is not None:
+            try:
+                self._event_log(f"[SEND] {_brief_event(event)}")
+            except Exception:
+                pass
         async with self._send_lock:
             await self._t.send(payload)
             if kind == "input_audio_buffer.append":
@@ -296,13 +306,18 @@ class RealtimeClient:
             self._vad_speaking = False
             self._log("[语音] 结束")
             if self._vad_speech_ms >= 200:
-                await self._commit_and_respond()
+                self._last_vad_end_at = time.monotonic()
+                if self._pending_user_task is None or self._pending_user_task.done():
+                    self._pending_user_task = asyncio.create_task(self._commit_and_respond())
+                else:
+                    self._pending_user_turn = True
 
     async def _commit_buffer_and_wait(self, timeout: float = 2.0) -> None:
         """提交输入缓冲并等待服务端确认（input_audio_buffer.committed），
         否则紧接着的 response.create 可能赶在用户消息创建前到达，模型会响应上一轮旧输入。"""
         self._commit_acked.clear()
         await self.send_event({"type": "input_audio_buffer.commit"})
+        self._last_commit_at = time.monotonic()
         try:
             await asyncio.wait_for(self._commit_acked.wait(), timeout)
         except asyncio.TimeoutError:
@@ -319,12 +334,17 @@ class RealtimeClient:
             except asyncio.TimeoutError:
                 pass
         async with self._turn_lock:
+            if self._last_vad_end_at and self._last_commit_at >= self._last_vad_end_at:
+                # 这句话的音频已经被工具回传/自动继续等流程顺便 commit 过了，避免重复建 turn
+                self._last_vad_end_at = 0.0
+                return
             if not self._response_idle.is_set() or self._vad_speaking:
                 # 忙的时候不要先 commit，否则会产生一条没人响应的用户 turn，
                 # 多来几次就把服务端 turn 队列(容量 8)撑爆。等空闲后再提交。
                 self._pending_user_turn = True
                 return
             self._pending_user_turn = False
+            self._last_vad_end_at = 0.0
             await self._commit_buffer_and_wait()
             if self._response_idle.is_set() and not self._vad_speaking:
                 await self.send_event({"type": "response.create"})
@@ -451,12 +471,22 @@ class RealtimeClient:
                 raw = await self._t.recv()
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", "ignore")
-                if self._cfg.log_events:
-                    self._log("[evt]", raw[:600])
                 try:
                     event = json.loads(raw)
                 except json.JSONDecodeError:
+                    if self._event_log is not None:
+                        try:
+                            self._event_log(f"[RECV-RAW] {raw[:1000]}")
+                        except Exception:
+                            pass
                     continue
+                if self._event_log is not None:
+                    try:
+                        self._event_log(f"[RECV] {_brief_event(event)}")
+                    except Exception:
+                        pass
+                if self._cfg.log_events:
+                    self._log("[evt]", raw[:600])
                 await self._dispatch(event)
         except asyncio.CancelledError:
             raise
@@ -660,7 +690,12 @@ class RealtimeClient:
             async with self._turn_lock:
                 if self._response_idle.is_set() and not self._vad_speaking:
                     if await self._wait_audio_bytes(8000, 1.0):
+                        if not (self._response_idle.is_set() and not self._vad_speaking):
+                            return
+                        self._pending_user_turn = False
                         await self._commit_buffer_and_wait()
+                    if not (self._response_idle.is_set() and not self._vad_speaking):
+                        return
                     # 用 tool_choice=required 强制这一轮必须产出工具调用，而不是又只回文字；
                     # 不额外插入用户消息，避免多占一轮 turn。
                     await self.send_event(
@@ -713,9 +748,10 @@ class RealtimeClient:
         self._flush_task = asyncio.create_task(self._flush_outputs())
 
     async def _flush_outputs(self) -> None:
-        """等当前响应结束后回传工具结果；先发一帧新画面再触发下一轮，保证模型能看到操作后的屏幕。"""
+        """等当前响应结束后回传工具结果；先发一帧新画面再触发下一轮，保证模型能看到操作后的屏幕。
+        工具结果回传、commit 和 response.create 在同一把锁里完成，避免留下没人响应的 turn。"""
         try:
-            # 1) 等模型当前响应结束（避免和旧响应重叠、也才能发图像）
+            # 1) 等模型当前响应结束
             if not self._response_idle.is_set():
                 try:
                     await asyncio.wait_for(self._response_idle.wait(), 10.0)
@@ -724,18 +760,6 @@ class RealtimeClient:
                     self._active_responses.clear()
                     self._refresh_response_idle()
             outputs, self._pending_outputs = self._pending_outputs, []
-            # 2) 回传工具结果
-            for call_id, output in outputs:
-                await self.send_event(
-                    {
-                        "type": "conversation.item.create",
-                        "item": {
-                            "type": "function_call_output",
-                            "call_id": call_id,
-                            "output": output,
-                        },
-                    }
-                )
             is_finish = False
             for _, output in outputs:
                 try:
@@ -744,23 +768,6 @@ class RealtimeClient:
                     data = {}
                 if isinstance(data, dict) and data.get("action") == "finish":
                     is_finish = True
-            if is_finish:
-                # finish 表示本轮任务结束：仍需触发一次收尾响应来关闭服务端的 turn，
-                # 但用 tool_choice=none 禁止再调用工具，避免又点击/循环；
-                # 同时防止未关闭的 turn 在会话里堆积（Turn queue overflow）。
-                self._closing_after_finish = True
-                async with self._turn_lock:
-                    if self._response_idle.is_set() and not self._vad_speaking:
-                        await self.send_event(
-                            {
-                                "type": "response.create",
-                                "response": {
-                                    "tool_choice": "none",
-                                    "instructions": "任务已经完成。不要调用任何工具，只用一句简短自然的话确认结果。",
-                                },
-                            }
-                        )
-                return
             skip_refresh = True
             for _, output in outputs:
                 try:
@@ -770,27 +777,60 @@ class RealtimeClient:
                 except Exception:
                     skip_refresh = False
                     break
-            if not skip_refresh:
-                # 3) 抓一帧操作后的最新画面并等它发出去（稍等一下，避免界面还没刷新/录屏卡顿）
+            has_audio = False
+            if not is_finish and not skip_refresh:
                 await asyncio.sleep(0.1)
                 base = self._image_count
                 if self._request_frame is not None:
                     self._request_frame()
                 await self._wait_new_image(base, 1.5)
-                # 4) 提交音频+图像缓冲，让这帧画面进入对话上下文
-                #    （音频缓冲太小会被服务端拒绝：'buffer too small, or have no audio'）
-                has_audio = await self._wait_audio_bytes(8000, 1.5)  # 约 500ms 的 16k PCM 缓冲
-                if has_audio:
-                    async with self._turn_lock:
-                        if self._response_idle.is_set() and not self._vad_speaking:
-                            self._pending_user_turn = False
-                            await self._commit_buffer_and_wait()
-                elif self._cfg.log_events:
+                has_audio = await self._wait_audio_bytes(8000, 1.5)
+                if not has_audio and self._cfg.log_events:
                     self._log("[跳过] 音频缓冲不足，未提交图像")
-            # 5) 触发模型继续（串行且仅在空闲时发，避免并发 response.create 撑爆 turn 队列）
-            async with self._turn_lock:
+            # 等空闲且用户没在说话；这期间若用户插话，让用户的回合先走完
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 15.0
+            while True:
                 if self._response_idle.is_set() and not self._vad_speaking:
-                    await self.send_event({"type": "response.create"})
+                    break
+                if loop.time() >= deadline:
+                    self._pending_outputs = outputs + self._pending_outputs
+                    return
+                await asyncio.sleep(0.05)
+            async with self._turn_lock:
+                if not (self._response_idle.is_set() and not self._vad_speaking):
+                    self._pending_outputs = outputs + self._pending_outputs
+                    return
+                # 2) 回传工具结果
+                for call_id, output in outputs:
+                    await self.send_event(
+                        {
+                            "type": "conversation.item.create",
+                            "item": {
+                                "type": "function_call_output",
+                                "call_id": call_id,
+                                "output": output,
+                            },
+                        }
+                    )
+                if is_finish:
+                    # finish 收尾：用 tool_choice=none 关闭本轮 turn，防止再调工具或留下未关闭 turn
+                    self._closing_after_finish = True
+                    await self.send_event(
+                        {
+                            "type": "response.create",
+                            "response": {
+                                "tool_choice": "none",
+                                "instructions": "任务已经完成。不要调用任何工具，只用一句简短自然的话确认结果。",
+                            },
+                        }
+                    )
+                    return
+                if not skip_refresh and has_audio:
+                    self._pending_user_turn = False
+                    await self._commit_buffer_and_wait()
+                # 3) 触发模型继续
+                await self.send_event({"type": "response.create"})
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -799,6 +839,31 @@ class RealtimeClient:
             self._flush_task = None
             if self._pending_outputs:
                 self._schedule_flush()
+
+
+def _brief_event(event: dict[str, Any]) -> str:
+    """把事件压缩成单行用于文件日志：音频/图像大字段只记长度，其余 JSON 保留。"""
+    kind = event.get("type", "")
+    if kind == "input_audio_buffer.append":
+        return f"input_audio_buffer.append audio_chars={len(str(event.get('audio', '')))}"
+    if kind == "input_image_buffer.append":
+        return f"input_image_buffer.append image_chars={len(str(event.get('image', '')))}"
+    if kind == "response.audio.delta":
+        return f"response.audio.delta chars={len(str(event.get('delta', '')))}"
+    def shrink(obj: Any, depth: int = 0) -> Any:
+        if isinstance(obj, str):
+            return obj if len(obj) <= 2000 else obj[:1000] + f"...<{len(obj)} chars>"
+        if isinstance(obj, dict):
+            return {k: shrink(v, depth + 1) for k, v in obj.items()}
+        if isinstance(obj, list):
+            if depth > 6:
+                return f"<list len={len(obj)}>"
+            return [shrink(v, depth + 1) for v in obj]
+        return obj
+    try:
+        return json.dumps(shrink(event), ensure_ascii=False)
+    except Exception:
+        return str(event)[:1000]
 
 
 def _pcm_rms(pcm: bytes) -> float:

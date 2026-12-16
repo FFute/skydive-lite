@@ -7,7 +7,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+import threading
 import time
+from pathlib import Path
 
 from actions import ActionExecutor
 from capture import AudioPlayer, FakeMicSource, FakeScreenSource, MicSource, ScreenSource
@@ -32,7 +34,8 @@ def parse_args(argv: list[str]) -> tuple[Config, str, bool]:
     p.add_argument("--play-audio", action="store_true", help="播放模型语音（建议戴耳机）")
     p.add_argument("--speak", action="store_true", help="让模型用语音播报想法和动作（同时输出文字）")
     p.add_argument("--auto-continue", action="store_true", help="模型只回文字没调工具时，自动补一帧画面催它继续（也可设 SKYDIVE_AUTO_CONTINUE=1）")
-    p.add_argument("--log-events", action="store_true", help="打印原始服务端事件，排查协议用")
+    p.add_argument("--log-events", action="store_true", help="在终端打印原始服务端事件，排查协议用（文件日志默认总是记录收发事件）")
+    p.add_argument("--log-file", default=None, help="运行日志文件路径（默认 logs/session-时间戳.log）")
     p.add_argument("--no-diff", action="store_true", help="关闭帧差，屏幕没变也照发")
     a = p.parse_args(argv)
 
@@ -57,6 +60,8 @@ def parse_args(argv: list[str]) -> tuple[Config, str, bool]:
         cfg.model = a.model
     if a.log_events:
         cfg.log_events = True
+    if a.log_file:
+        cfg.log_file = a.log_file
     if a.no_diff:
         cfg.frame_diff_threshold = 0
     if a.speak:
@@ -109,7 +114,7 @@ class AbortWatcher:
         listener.start()
 
 
-async def amain(cfg: Config, say: str, play_audio: bool) -> None:
+async def amain(cfg: Config, say: str, play_audio: bool, event_log=None) -> None:
     if not cfg.api_key:
         print("缺少 DASHSCOPE_API_KEY（见 README / .env.example）", file=sys.stderr)
         return
@@ -142,6 +147,7 @@ async def amain(cfg: Config, say: str, play_audio: bool) -> None:
         transport,
         on_tool_call=lambda name, args: executor.execute(name, args),
         on_audio=player.write if player else None,
+        event_log=event_log,
     )
 
     gate = asyncio.Event()  # 发过音频之后才允许发图像
@@ -238,12 +244,91 @@ async def amain(cfg: Config, say: str, play_audio: bool) -> None:
         await client.close()
 
 
+class _TeeStream:
+    """把终端输出同时按行加时间戳写入日志文件。"""
+
+    def __init__(self, stream, logfile, lock: threading.Lock) -> None:
+        self._stream = stream
+        self._logfile = logfile
+        self._lock = lock
+        self._line_start = True
+
+    def write(self, text: str) -> int:
+        if not text:
+            return 0
+        with self._lock:
+            try:
+                self._stream.write(text)
+            except Exception:
+                pass
+            try:
+                for piece in text.splitlines(keepends=True):
+                    if self._line_start:
+                        self._logfile.write(time.strftime("%H:%M:%S ") + "")
+                    self._logfile.write(piece)
+                    self._line_start = piece.endswith("\n")
+                self._logfile.flush()
+            except Exception:
+                pass
+        return len(text)
+
+    def flush(self) -> None:
+        try:
+            self._stream.flush()
+        except Exception:
+            pass
+        try:
+            self._logfile.flush()
+        except Exception:
+            pass
+
+    def isatty(self) -> bool:
+        return bool(getattr(self._stream, "isatty", lambda: False)())
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def setup_run_log(cfg: Config):
+    """始终写一份带时间戳的运行日志（终端输出 + 服务端收发事件）。"""
+    path = Path(cfg.log_file) if cfg.log_file else Path(__file__).resolve().parent / "logs" / f"session-{time.strftime('%Y%m%d-%H%M%S')}.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a", encoding="utf-8", buffering=1)
+    fh.write(f"===== Skydive session {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
+    lock = threading.Lock()
+    orig_out, orig_err = sys.stdout, sys.stderr
+    sys.stdout = _TeeStream(orig_out, fh, lock)
+    sys.stderr = _TeeStream(orig_err, fh, lock)
+
+    def event_log(line: str) -> None:
+        with lock:
+            try:
+                fh.write(f"{time.strftime('%H:%M:%S')}.{int((time.time() % 1) * 1000):03d} {line}\n")
+                fh.flush()
+            except Exception:
+                pass
+
+    print(f"[日志] 本次运行日志：{path}")
+
+    def close() -> None:
+        sys.stdout, sys.stderr = orig_out, orig_err
+        try:
+            fh.close()
+        except Exception:
+            pass
+
+    return path, event_log, close
+
+
 def main(argv: list[str] | None = None) -> None:
     cfg, say, play_audio = parse_args(list(sys.argv[1:] if argv is None else argv))
+    log_path, event_log, close_log = setup_run_log(cfg)
     try:
-        asyncio.run(amain(cfg, say, play_audio))
+        asyncio.run(amain(cfg, say, play_audio, event_log=event_log))
     except KeyboardInterrupt:
         print("\n退出")
+    finally:
+        close_log()
 
 
 if __name__ == "__main__":

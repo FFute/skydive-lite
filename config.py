@@ -81,6 +81,7 @@ class Config:
 
     # ---- 调试 ----
     log_events: bool = False
+    log_file: str = ""  # 运行日志路径；为空则自动写到 logs/session-*.log
     fake: bool = False  # 用假屏幕/假麦克风，不碰真实设备
 
     @classmethod
@@ -98,6 +99,7 @@ class Config:
             dry_run=_env_bool("SKYDIVE_DRY_RUN"),
             confirm_all=_env_bool("SKYDIVE_CONFIRM_ALL"),
             log_events=_env_bool("SKYDIVE_LOG_EVENTS"),
+            log_file=os.getenv("SKYDIVE_LOG_FILE", cls.log_file),
             fake=_env_bool("SKYDIVE_FAKE"),
             speak=_env_bool("SKYDIVE_SPEAK"),
             vad_silence_ms=int(os.getenv("SKYDIVE_VAD_SILENCE_MS", cls.vad_silence_ms)),
