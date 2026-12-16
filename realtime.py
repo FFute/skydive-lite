@@ -565,19 +565,29 @@ class RealtimeClient:
                         },
                     }
                 )
-            # 3) 抓一帧操作后的最新画面并等它发出去（稍等一下，避免界面还没刷新/录屏卡顿）
-            await asyncio.sleep(0.15)
-            base = self._image_count
-            if self._request_frame is not None:
-                self._request_frame()
-            await self._wait_new_image(base, 2.0)
-            # 4) 提交音频+图像缓冲，让这帧画面进入对话上下文
-            #    （音频缓冲太小会被服务端拒绝：'buffer too small, or have no audio'）
-            has_audio = await self._wait_audio_bytes(8000, 1.5)  # 约 500ms 的 16k PCM 缓冲
-            if has_audio:
-                await self.send_event({"type": "input_audio_buffer.commit"})
-            elif self._cfg.log_events:
-                self._log("[跳过] 音频缓冲不足，未提交图像")
+            skip_refresh = True
+            for _, output in outputs:
+                try:
+                    if not json.loads(output).get("no_screen_refresh"):
+                        skip_refresh = False
+                        break
+                except Exception:
+                    skip_refresh = False
+                    break
+            if not skip_refresh:
+                # 3) 抓一帧操作后的最新画面并等它发出去（稍等一下，避免界面还没刷新/录屏卡顿）
+                await asyncio.sleep(0.12)
+                base = self._image_count
+                if self._request_frame is not None:
+                    self._request_frame()
+                await self._wait_new_image(base, 1.5)
+                # 4) 提交音频+图像缓冲，让这帧画面进入对话上下文
+                #    （音频缓冲太小会被服务端拒绝：'buffer too small, or have no audio'）
+                has_audio = await self._wait_audio_bytes(8000, 1.5)  # 约 500ms 的 16k PCM 缓冲
+                if has_audio:
+                    await self.send_event({"type": "input_audio_buffer.commit"})
+                elif self._cfg.log_events:
+                    self._log("[跳过] 音频缓冲不足，未提交图像")
             # 5) 触发模型继续
             await self.send_event({"type": "response.create"})
         except asyncio.CancelledError:

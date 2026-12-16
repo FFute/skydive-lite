@@ -370,6 +370,19 @@ class ProtocolTests(unittest.TestCase):
         )
 
 
+class ClickGuardTests(unittest.TestCase):
+    def test_duplicate_click_is_blocked_without_screen_refresh(self):
+        cfg = Config(api_key="k", dry_run=True)
+        ex = ActionExecutor(cfg, (1920, 1080), logger=lambda *a: None)
+        r1 = ex.execute("click", {"x": 0.5, "y": 0.5})
+        r2 = ex.execute("click", {"x": 0.5, "y": 0.5})
+        r3 = ex.execute("click", {"x": 0.6, "y": 0.5})
+        self.assertTrue(r1["ok"])
+        self.assertFalse(r2["ok"])
+        self.assertTrue(r2.get("no_screen_refresh"))
+        self.assertTrue(r3["ok"])
+
+
 class DotenvTests(unittest.TestCase):
     def test_load_dotenv_sets_missing_and_keeps_existing(self):
         import os

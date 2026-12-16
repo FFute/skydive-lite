@@ -98,13 +98,17 @@ class ActionExecutor:
         else:
             self._last_click = sig
             self._same_click_count = 1
-        if self._same_click_count > 2:
+        if self._same_click_count > 1:
             return {
                 "ok": False,
-                "error": f"已经连续 {self._same_click_count - 1} 次点击同一坐标 ({x}, {y})，画面没有变化；请调整坐标或换其他方式",
+                "error": (
+                    f"坐标 ({x}, {y}) 刚刚已经点过且画面没变化，已拦截重复点击。"
+                    "请立即改用其他坐标，或改用 hotkey/其他工具，禁止再次点击同一坐标。"
+                ),
                 "action": "click",
                 "x": x,
                 "y": y,
+                "no_screen_refresh": True,
             }
         if self._cfg.dry_run:
             return {"dry_run": True, "action": "click", "x": x, "y": y,
@@ -201,7 +205,7 @@ class ActionExecutor:
         self.finished = True
         summary = str(args.get("summary", ""))
         self._log(f"[完成] {summary}")
-        return {"action": "finish", "summary": summary}
+        return {"action": "finish", "summary": summary, "no_screen_refresh": True}
 
     # ---- 内部 ----
     def _xy(self, args: dict[str, Any]) -> tuple[int, int]:
