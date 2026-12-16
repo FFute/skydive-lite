@@ -57,6 +57,27 @@ class ScreenSource:
         if sw > self.max_width:
             img = img.resize((self.max_width, round(sh * self.max_width / sw)), Image.LANCZOS)
 
+        # 把鼠标位置用红色十字圆圈画进截图，让模型能对照光标和目标位置校准点击
+        try:
+            import ctypes
+            from PIL import ImageDraw
+
+            class _POINT(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+            pt = _POINT()
+            if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                cx = (pt.x - int(mon.get("left", 0))) * img.width / max(sw, 1)
+                cy = (pt.y - int(mon.get("top", 0))) * img.height / max(sh, 1)
+                if 0 <= cx < img.width and 0 <= cy < img.height:
+                    draw = ImageDraw.Draw(img)
+                    r = 12
+                    draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(255, 40, 40), width=3)
+                    draw.line((cx - r - 6, cy, cx + r + 6, cy), fill=(255, 40, 40), width=2)
+                    draw.line((cx, cy - r - 6, cx, cy + r + 6), fill=(255, 40, 40), width=2)
+        except Exception:
+            pass
+
         quality = self.quality
         while True:
             buf = io.BytesIO()
