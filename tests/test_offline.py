@@ -450,7 +450,7 @@ class CommitAckOrderTests(unittest.TestCase):
 
 
 class FinishStopsLoopTests(unittest.TestCase):
-    def test_finish_does_not_trigger_next_response(self):
+    def test_finish_closes_turn_without_tools(self):
         cfg = Config(api_key="k")
         events = [
             {"type": "session.updated"},
@@ -476,7 +476,9 @@ class FinishStopsLoopTests(unittest.TestCase):
 
         transport = run(scenario())
         self.assertIn("conversation.item.create", transport.types())
-        self.assertNotIn("response.create", transport.types())
+        creates = [e for e in transport.sent if e.get("type") == "response.create"]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0].get("response", {}).get("tool_choice"), "none")
 
 
 class TextCallbackTests(unittest.TestCase):

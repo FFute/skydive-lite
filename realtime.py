@@ -109,6 +109,7 @@ class RealtimeClient:
         self._audio_event = asyncio.Event()
         self._commit_acked = asyncio.Event()
         self._commit_acked.set()
+        self._turn_lock = asyncio.Lock()
         # 模型响应进行中（含刚发出 response.create 等待 response.created）时，服务端不接受图像追加
         self._active_responses: set[str] = set()
         self._pending_response = False
@@ -132,6 +133,7 @@ class RealtimeClient:
         self._autocontinue_streak = 0
         self._calls: dict[str, dict[str, str]] = {}
         self._handled: set[str] = set()
+        self._closing_after_finish = False
         self._text = ""
 
     # ---------------- 生命周期 ----------------
@@ -273,7 +275,7 @@ class RealtimeClient:
                     self._vad_speech_ms = 0
                     self._vad_silence_ms = 0
                     self._log("[语音] 开始")
-                    if self._active_responses:
+                    if self._active_responses or self._pending_response:
                         asyncio.create_task(self.cancel_response())
             else:
                 self._vad_loud_chunks = 0
@@ -302,8 +304,17 @@ class RealtimeClient:
     async def _commit_and_respond(self) -> None:
         if not self._input_audio_ready.is_set():
             return
-        await self._commit_buffer_and_wait()
-        await self.send_event({"type": "response.create"})
+        # 若上一轮响应还在生成/排队，先等它结束（说话开始时已发过 cancel），
+        # 不要叠加 response.create 把服务端 turn 队列撑爆。
+        if not self._response_idle.is_set():
+            try:
+                await asyncio.wait_for(self._response_idle.wait(), 2.0)
+            except asyncio.TimeoutError:
+                pass
+        async with self._turn_lock:
+            await self._commit_buffer_and_wait()
+            if self._response_idle.is_set() and not self._vad_speaking:
+                await self.send_event({"type": "response.create"})
 
     async def _wait_images_allowed(self, timeout: float = 1.0) -> bool:
         """等“当前有音频且不在响应中”这个条件成立，超时返回 False。"""
@@ -383,6 +394,7 @@ class RealtimeClient:
 
     async def say(self, text: str) -> None:
         """用文字下指令（等价于用户说了一句话）。"""
+        self._closing_after_finish = False
         self._update_autonomous(text)
         await self.send_event(
             {
@@ -475,6 +487,8 @@ class RealtimeClient:
             self._audio_bytes_since_reset = 0
             self._audio_event.clear()
             self._commit_acked.set()
+            if kind == "input_audio_buffer.committed":
+                self._closing_after_finish = False
         elif kind == "response.created":
             response = event.get("response") or {}
             rid = str(response.get("id") or event.get("response_id") or "")
@@ -614,6 +628,9 @@ class RealtimeClient:
             return
         if call_id:
             self._handled.add(call_id)
+        if self._closing_after_finish:
+            self._log(f"[忽略] 任务已结束，不再执行工具 {name}")
+            return
         if isinstance(raw_args, str):
             try:
                 args = json.loads(raw_args or "{}")
@@ -678,8 +695,21 @@ class RealtimeClient:
                 if isinstance(data, dict) and data.get("action") == "finish":
                     is_finish = True
             if is_finish:
-                # finish 表示本轮任务结束：回传工具结果后不再自动触发下一轮，
-                # 否则模型会在每次 finish 后又被 response.create 拉起来继续行动，形成循环。
+                # finish 表示本轮任务结束：仍需触发一次收尾响应来关闭服务端的 turn，
+                # 但用 tool_choice=none 禁止再调用工具，避免又点击/循环；
+                # 同时防止未关闭的 turn 在会话里堆积（Turn queue overflow）。
+                self._closing_after_finish = True
+                async with self._turn_lock:
+                    if self._response_idle.is_set() and not self._vad_speaking:
+                        await self.send_event(
+                            {
+                                "type": "response.create",
+                                "response": {
+                                    "tool_choice": "none",
+                                    "instructions": "任务已经完成。不要调用任何工具，只用一句简短自然的话确认结果。",
+                                },
+                            }
+                        )
                 return
             skip_refresh = True
             for _, output in outputs:
@@ -701,11 +731,15 @@ class RealtimeClient:
                 #    （音频缓冲太小会被服务端拒绝：'buffer too small, or have no audio'）
                 has_audio = await self._wait_audio_bytes(8000, 1.5)  # 约 500ms 的 16k PCM 缓冲
                 if has_audio:
-                    await self._commit_buffer_and_wait()
+                    async with self._turn_lock:
+                        if self._response_idle.is_set() and not self._vad_speaking:
+                            await self._commit_buffer_and_wait()
                 elif self._cfg.log_events:
                     self._log("[跳过] 音频缓冲不足，未提交图像")
-            # 5) 触发模型继续
-            await self.send_event({"type": "response.create"})
+            # 5) 触发模型继续（串行且仅在空闲时发，避免并发 response.create 撑爆 turn 队列）
+            async with self._turn_lock:
+                if self._response_idle.is_set() and not self._vad_speaking:
+                    await self.send_event({"type": "response.create"})
         except asyncio.CancelledError:
             raise
         except Exception as exc:
