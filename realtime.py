@@ -47,7 +47,24 @@ class WebsocketsTransport:
             self._cm = websockets.connect(self.url, additional_headers=self.headers, **kwargs)
         except TypeError:  # 老版本参数名是 extra_headers
             self._cm = websockets.connect(self.url, extra_headers=self.headers, **kwargs)
-        self._ws = await self._cm.__aenter__()
+        try:
+            self._ws = await self._cm.__aenter__()
+        except Exception as exc:
+            resp = getattr(exc, "response", None)
+            status = getattr(resp, "status_code", None)
+            if status is not None:
+                body = getattr(resp, "body", b"") or b""
+                if isinstance(body, (bytes, bytearray)):
+                    body = body.decode("utf-8", "ignore")
+                try:
+                    data = json.loads(body)
+                    detail = f"code={data.get('code')}, message={data.get('message')}"
+                    if data.get("request_id"):
+                        detail += f", request_id={data['request_id']}"
+                except Exception:
+                    detail = str(body).strip()[:300]
+                raise RuntimeError(f"WebSocket 握手被拒绝 HTTP {status}: {detail}") from exc
+            raise
 
     async def send(self, data: str) -> None:
         await self._ws.send(data)
